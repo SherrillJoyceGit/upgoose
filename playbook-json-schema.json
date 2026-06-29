@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alva.ai/schemas/playbook.v0.1.json",
+  "title": "Alva Playbook v0.1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "description", "asset_scope", "signals", "compliance"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1, "pattern": "^pb_[a-z0-9_]+$" },
+    "name": { "type": "string", "minLength": 1 },
+    "description": { "type": "string", "minLength": 1 },
+    "asset_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asset_class", "region", "universe"],
+      "properties": {
+        "asset_class": { "const": "equity" },
+        "region": { "const": "US" },
+        "universe": { "type": "string", "minLength": 1 },
+        "symbols": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Z.:-]{1,12}$" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "signals": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/signal" }
+    },
+    "backtest": { "$ref": "#/$defs/backtest" },
+    "monitor": { "$ref": "#/$defs/monitor" },
+    "alerts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/alert" }
+    },
+    "ai_digest": { "$ref": "#/$defs/ai_digest" },
+    "compliance": { "$ref": "#/$defs/compliance" }
+  },
+  "$defs": {
+    "signal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "metric", "operator"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "enum": ["market", "fundamental", "event", "watchlist", "social", "options", "macro"] },
+        "metric": { "type": "string", "minLength": 1 },
+        "operator": { "enum": [">", ">=", "<", "<=", "=", "!=", "contains", "crosses_above", "crosses_below"] },
+        "value": { "type": ["number", "string", "boolean"] },
+        "keywords": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "lookback_days": { "type": "integer", "minimum": 1, "maximum": 2520 }
+      }
+    },
+    "backtest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "start_date": { "type": "string" },
+        "end_date": { "type": "string" },
+        "rebalance": { "enum": ["daily", "weekly", "monthly"] },
+        "benchmark": { "type": "string" },
+        "transaction_cost_bps": { "type": "number", "minimum": 0 },
+        "slippage_bps": { "type": "number", "minimum": 0 }
+      }
+    },
+    "monitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "frequency": { "enum": ["hourly", "daily", "weekly"] },
+        "timezone": { "type": "string" }
+      }
+    },
+    "alert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["channel", "condition"],
+      "properties": {
+        "channel": { "enum": ["telegram", "email", "webhook"] },
+        "condition": { "type": "string", "minLength": 1 },
+        "cooldown_hours": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ai_digest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "require_citations"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "require_citations": { "type": "boolean" },
+        "tone": { "enum": ["research_assistant", "brief", "analyst"] }
+      }
+    },
+    "compliance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["output_mode", "disallow_personalized_advice", "show_backtest_disclaimer"],
+      "properties": {
+        "output_mode": { "const": "research_only" },
+        "disallow_personalized_advice": { "const": true },
+        "show_backtest_disclaimer": { "const": true }
+      }
+    }
+  }
+}

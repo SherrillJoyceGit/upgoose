@@ -1,0 +1,84 @@
+[
+  {
+    "id": "pb_ai_infrastructure_theme_tracker_v001",
+    "name": "AI Infrastructure Theme Tracker",
+    "description": "Monitor AI infrastructure stocks for price, volume, news, earnings, and analyst catalysts.",
+    "asset_scope": {
+      "asset_class": "equity",
+      "region": "US",
+      "universe": "us_ai_infrastructure",
+      "symbols": ["NVDA", "AMD", "AVGO", "SMCI", "ANET"]
+    },
+    "signals": [
+      { "id": "return_20d_gt_10pct", "type": "market", "metric": "return_20d", "operator": ">", "value": 0.1 },
+      { "id": "volume_spike_30d", "type": "market", "metric": "volume_vs_30d_avg", "operator": ">", "value": 2 },
+      { "id": "ai_news_mentions", "type": "event", "metric": "news_keyword_count", "operator": ">=", "value": 3, "keywords": ["AI", "datacenter", "GPU", "accelerator"] }
+    ],
+    "backtest": { "enabled": true, "start_date": "2021-01-01", "end_date": "latest", "rebalance": "weekly", "benchmark": "SPY", "transaction_cost_bps": 10, "slippage_bps": 5 },
+    "monitor": { "enabled": true, "frequency": "daily", "timezone": "America/New_York" },
+    "alerts": [{ "channel": "telegram", "condition": "any_signal_triggered", "cooldown_hours": 24 }],
+    "ai_digest": { "enabled": true, "require_citations": true, "tone": "research_assistant" },
+    "compliance": { "output_mode": "research_only", "disallow_personalized_advice": true, "show_backtest_disclaimer": true }
+  },
+  {
+    "id": "pb_earnings_surprise_tracker_v001",
+    "name": "Earnings Surprise Tracker",
+    "description": "Find companies with positive earnings surprise and confirming price momentum.",
+    "asset_scope": { "asset_class": "equity", "region": "US", "universe": "us_large_mid_cap" },
+    "signals": [
+      { "id": "eps_surprise_positive", "type": "fundamental", "metric": "eps_surprise_pct", "operator": ">", "value": 0.05 },
+      { "id": "post_earnings_return_positive", "type": "market", "metric": "return_5d_after_event", "operator": ">", "value": 0 }
+    ],
+    "backtest": { "enabled": true, "start_date": "2020-01-01", "end_date": "latest", "rebalance": "weekly", "benchmark": "SPY", "transaction_cost_bps": 10, "slippage_bps": 5 },
+    "monitor": { "enabled": true, "frequency": "daily", "timezone": "America/New_York" },
+    "alerts": [{ "channel": "email", "condition": "all_signals_triggered", "cooldown_hours": 24 }],
+    "ai_digest": { "enabled": true, "require_citations": true, "tone": "brief" },
+    "compliance": { "output_mode": "research_only", "disallow_personalized_advice": true, "show_backtest_disclaimer": true }
+  },
+  {
+    "id": "pb_high_dividend_quality_screener_v001",
+    "name": "High Dividend Quality Screener",
+    "description": "Screen dividend-paying companies with healthier cash flow and leverage metrics.",
+    "asset_scope": { "asset_class": "equity", "region": "US", "universe": "us_dividend_stocks" },
+    "signals": [
+      { "id": "dividend_yield_min", "type": "fundamental", "metric": "dividend_yield", "operator": ">=", "value": 0.03 },
+      { "id": "fcf_positive", "type": "fundamental", "metric": "free_cash_flow", "operator": ">", "value": 0 },
+      { "id": "net_debt_to_ebitda_cap", "type": "fundamental", "metric": "net_debt_to_ebitda", "operator": "<", "value": 3 }
+    ],
+    "backtest": { "enabled": true, "start_date": "2018-01-01", "end_date": "latest", "rebalance": "monthly", "benchmark": "SPY", "transaction_cost_bps": 10, "slippage_bps": 5 },
+    "monitor": { "enabled": true, "frequency": "weekly", "timezone": "America/New_York" },
+    "alerts": [{ "channel": "email", "condition": "screen_membership_changed", "cooldown_hours": 168 }],
+    "ai_digest": { "enabled": true, "require_citations": true, "tone": "research_assistant" },
+    "compliance": { "output_mode": "research_only", "disallow_personalized_advice": true, "show_backtest_disclaimer": true }
+  },
+  {
+    "id": "pb_analyst_upgrade_monitor_v001",
+    "name": "Analyst Upgrade Monitor",
+    "description": "Track analyst upgrades and confirm with price-volume reaction.",
+    "asset_scope": { "asset_class": "equity", "region": "US", "universe": "us_large_mid_cap" },
+    "signals": [
+      { "id": "analyst_upgrade_event", "type": "event", "metric": "analyst_rating_change", "operator": "contains", "value": "upgrade" },
+      { "id": "volume_confirmation", "type": "market", "metric": "volume_vs_30d_avg", "operator": ">", "value": 1.5 }
+    ],
+    "backtest": { "enabled": true, "start_date": "2020-01-01", "end_date": "latest", "rebalance": "weekly", "benchmark": "SPY", "transaction_cost_bps": 10, "slippage_bps": 5 },
+    "monitor": { "enabled": true, "frequency": "daily", "timezone": "America/New_York" },
+    "alerts": [{ "channel": "telegram", "condition": "all_signals_triggered", "cooldown_hours": 24 }],
+    "ai_digest": { "enabled": true, "require_citations": true, "tone": "brief" },
+    "compliance": { "output_mode": "research_only", "disallow_personalized_advice": true, "show_backtest_disclaimer": true }
+  },
+  {
+    "id": "pb_momentum_volume_breakout_v001",
+    "name": "Momentum + Volume Breakout Watchlist",
+    "description": "Monitor selected stocks for technical breakout and abnormal volume.",
+    "asset_scope": { "asset_class": "equity", "region": "US", "universe": "custom_watchlist", "symbols": ["AAPL", "MSFT", "NVDA", "META", "AMZN"] },
+    "signals": [
+      { "id": "price_crosses_50d_high", "type": "market", "metric": "price_vs_50d_high", "operator": "crosses_above", "value": 1 },
+      { "id": "volume_spike", "type": "market", "metric": "volume_vs_30d_avg", "operator": ">", "value": 2 }
+    ],
+    "backtest": { "enabled": true, "start_date": "2020-01-01", "end_date": "latest", "rebalance": "weekly", "benchmark": "SPY", "transaction_cost_bps": 10, "slippage_bps": 5 },
+    "monitor": { "enabled": true, "frequency": "daily", "timezone": "America/New_York" },
+    "alerts": [{ "channel": "telegram", "condition": "all_signals_triggered", "cooldown_hours": 24 }],
+    "ai_digest": { "enabled": true, "require_citations": true, "tone": "research_assistant" },
+    "compliance": { "output_mode": "research_only", "disallow_personalized_advice": true, "show_backtest_disclaimer": true }
+  }
+]

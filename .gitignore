@@ -1,0 +1,18 @@
+# Local agent/runtime state
+.ai-bridge/
+output/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Logs and temporary files
+*.log
+.DS_Store

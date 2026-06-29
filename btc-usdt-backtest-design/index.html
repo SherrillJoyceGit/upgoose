@@ -1,817 +1,146 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>BTC/USDT 回测终端</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #070a0f;
-      --shell: #0c1118;
-      --panel: #111821;
-      --panel-2: #0e141d;
-      --panel-3: #151e29;
-      --line: #233142;
-      --line-soft: rgba(148, 163, 184, 0.16);
-      --ink: #edf4ff;
-      --muted: #8d9caf;
-      --faint: #5d6a7b;
-      --green: #30d18c;
-      --green-soft: rgba(48, 209, 140, 0.14);
-      --red: #ff6262;
-      --amber: #f5b84b;
-      --blue: #74a8ff;
-      --purple: #b58cff;
-      --radius: 8px;
-    }
-
-    * { box-sizing: border-box; }
-
-    body {
-      margin: 0;
-      min-height: 100vh;
-      background: var(--bg);
-      color: var(--ink);
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      letter-spacing: 0;
-    }
-
-    button,
-    input,
-    select { font: inherit; }
-
-    button {
-      min-height: 34px;
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      background: #121b25;
-      color: var(--ink);
-      padding: 0 12px;
-      cursor: pointer;
-    }
-
-    button:hover { border-color: #3a4d63; }
-
-    .primary {
-      border-color: rgba(48, 209, 140, 0.45);
-      background: linear-gradient(180deg, #34d996, #1da76d);
-      color: #03100b;
-      font-weight: 800;
-    }
-
-    .ghost { background: transparent; }
-
-    .app {
-      display: grid;
-      grid-template-rows: 56px 1fr;
-      min-height: 100vh;
-    }
-
-    .topbar {
-      display: grid;
-      grid-template-columns: 260px minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 18px;
-      padding: 0 18px;
-      border-bottom: 1px solid var(--line);
-      background: rgba(10, 15, 22, 0.96);
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      min-width: 0;
-    }
-
-    .mark {
-      display: grid;
-      place-items: center;
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      background: var(--green);
-      color: #03100b;
-      font-weight: 900;
-    }
-
-    .brand strong { display: block; font-size: 14px; }
-    .brand span { display: block; color: var(--muted); font-size: 12px; }
-
-    .symbol-bar {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-    }
-
-    .symbol-pill,
-    .mini-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      min-height: 32px;
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      background: #101720;
-      padding: 0 10px;
-      color: var(--muted);
-      white-space: nowrap;
-    }
-
-    .symbol-pill strong { color: var(--ink); font-size: 15px; }
-    .mini-pill b { color: var(--green); }
-
-    .top-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .layout {
-      display: grid;
-      grid-template-columns: 64px minmax(760px, 1fr) 380px;
-      min-height: 0;
-    }
-
-    .rail {
-      display: grid;
-      align-content: start;
-      justify-items: center;
-      gap: 12px;
-      padding: 14px 10px;
-      border-right: 1px solid var(--line);
-      background: #090e15;
-    }
-
-    .rail button {
-      width: 42px;
-      height: 42px;
-      padding: 0;
-      color: var(--muted);
-    }
-
-    .rail button.active {
-      background: var(--green-soft);
-      border-color: rgba(48, 209, 140, 0.45);
-      color: var(--green);
-    }
-
-    .main {
-      display: grid;
-      grid-template-rows: auto minmax(360px, 1fr) auto;
-      gap: 12px;
-      min-width: 0;
-      padding: 12px;
-      background: var(--shell);
-    }
-
-    .ticker-grid {
-      display: grid;
-      grid-template-columns: 1.2fr repeat(4, minmax(120px, 1fr));
-      gap: 1px;
-      border: 1px solid var(--line);
-      background: var(--line);
-      border-radius: var(--radius);
-      overflow: hidden;
-    }
-
-    .quote,
-    .stat {
-      background: var(--panel);
-      padding: 14px;
-      min-width: 0;
-    }
-
-    .quote h1 {
-      margin: 0;
-      font-size: 26px;
-      line-height: 1.1;
-    }
-
-    .quote p,
-    .stat span,
-    .label,
-    label,
-    .muted { color: var(--muted); }
-
-    .quote p { margin: 6px 0 0; font-size: 12px; }
-    .stat span { display: block; font-size: 12px; }
-    .stat strong { display: block; margin-top: 7px; font-size: 19px; }
-
-    .positive { color: var(--green) !important; }
-    .negative { color: var(--red) !important; }
-    .amber { color: var(--amber) !important; }
-
-    .chart-shell {
-      display: grid;
-      grid-template-rows: auto minmax(0, 1fr) auto;
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--panel-2);
-      overflow: hidden;
-      min-height: 420px;
-    }
-
-    .panel-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--line-soft);
-    }
-
-    .panel-head h2 {
-      margin: 0;
-      font-size: 15px;
-      font-weight: 800;
-    }
-
-    .panel-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
-
-    .tabs {
-      display: inline-flex;
-      gap: 3px;
-      border: 1px solid var(--line);
-      background: #0a1018;
-      border-radius: 7px;
-      padding: 3px;
-    }
-
-    .tabs button {
-      min-height: 28px;
-      border: 0;
-      background: transparent;
-      color: var(--muted);
-      padding: 0 10px;
-    }
-
-    .tabs button.active { background: var(--panel-3); color: var(--ink); }
-
-    .chart-wrap { position: relative; min-height: 0; padding: 12px; }
-    canvas { display: block; width: 100%; height: 100%; min-height: 330px; }
-
-    .chart-badge {
-      position: absolute;
-      left: 22px;
-      top: 22px;
-      display: flex;
-      gap: 10px;
-      color: var(--muted);
-      font-size: 12px;
-      pointer-events: none;
-    }
-
-    .chart-badge b { color: var(--ink); }
-
-    .trade-log {
-      display: grid;
-      grid-template-columns: 1.4fr 1fr 1fr 1.2fr;
-      border-top: 1px solid var(--line-soft);
-      color: var(--muted);
-      font-size: 12px;
-    }
-
-    .trade-log div {
-      padding: 10px 14px;
-      border-right: 1px solid var(--line-soft);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .trade-log div:last-child { border-right: 0; }
-
-    .bottom-grid {
-      display: grid;
-      grid-template-columns: minmax(360px, 0.92fr) minmax(420px, 1fr);
-      gap: 12px;
-      min-height: 260px;
-    }
-
-    .panel {
-      border: 1px solid var(--line);
-      border-radius: var(--radius);
-      background: var(--panel);
-      overflow: hidden;
-      min-width: 0;
-    }
-
-    .strategy-form {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
-      padding: 14px;
-    }
-
-    label { display: grid; gap: 6px; font-size: 12px; }
-
-    input,
-    select {
-      min-height: 34px;
-      width: 100%;
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      background: #0b1119;
-      color: var(--ink);
-      padding: 7px 9px;
-      outline: none;
-    }
-
-    input:focus { border-color: rgba(48, 209, 140, 0.65); }
-
-    .result-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 1px;
-      background: var(--line-soft);
-      padding: 1px;
-    }
-
-    .result {
-      background: #0f1721;
-      padding: 14px;
-      min-height: 74px;
-    }
-
-    .result span { color: var(--muted); font-size: 12px; }
-    .result strong { display: block; margin-top: 7px; font-size: 18px; }
-
-    .trades {
-      padding: 12px 14px 14px;
-    }
-
-    .trades h3 {
-      margin: 0 0 8px;
-      font-size: 13px;
-    }
-
-    .trades ul {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: grid;
-      gap: 7px;
-    }
-
-    .trades li {
-      display: grid;
-      grid-template-columns: 1fr auto;
-      gap: 10px;
-      color: var(--muted);
-      font-size: 12px;
-      border-bottom: 1px solid var(--line-soft);
-      padding-bottom: 7px;
-    }
-
-    .inspector {
-      display: grid;
-      align-content: start;
-      gap: 12px;
-      padding: 12px;
-      border-left: 1px solid var(--line);
-      background: #090e15;
-      overflow: auto;
-    }
-
-    .model-form,
-    .digest,
-    .playbook,
-    .guardrails { padding: 14px; }
-
-    .model-form { display: grid; gap: 10px; }
-    .full { width: 100%; }
-
-    .digest {
-      display: grid;
-      gap: 10px;
-      color: var(--muted);
-      font-size: 13px;
-      line-height: 1.55;
-    }
-
-    .digest p { margin: 0; }
-
-    pre {
-      margin: 0;
-      max-height: 260px;
-      overflow: auto;
-      white-space: pre-wrap;
-      color: #c8d4e3;
-      font-size: 11px;
-      line-height: 1.5;
-    }
-
-    .guardrails {
-      color: var(--muted);
-      font-size: 13px;
-      line-height: 1.55;
-    }
-
-    .guardrails strong { color: var(--ink); }
-
-    @media (max-width: 1220px) {
-      .topbar { grid-template-columns: 230px 1fr; }
-      .top-actions { display: none; }
-      .layout { grid-template-columns: 56px minmax(0, 1fr); }
-      .inspector { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-
-    @media (max-width: 820px) {
-      .topbar,
-      .layout,
-      .ticker-grid,
-      .bottom-grid,
-      .inspector { grid-template-columns: 1fr; }
-      .rail { display: none; }
-      .main { padding: 10px; }
-      .strategy-form,
-      .result-grid { grid-template-columns: 1fr; }
-      .trade-log { grid-template-columns: 1fr 1fr; }
-      .symbol-bar { overflow-x: auto; }
-      .chart-shell { min-height: 380px; }
-    }
-  </style>
-</head>
-<body>
-  <main class="app">
-    <header class="topbar">
-      <div class="brand">
-        <span class="mark">A</span>
-        <div>
-          <strong>Alva Backtest Terminal</strong>
-          <span>research-only crypto lab</span>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BTC/USDT 回测工作台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">BT</span>
+          <div>
+            <strong>BTC/USDT 回测设计</strong>
+            <small>Database driven strategy workspace</small>
+          </div>
         </div>
-      </div>
-      <div class="symbol-bar">
-        <span class="symbol-pill"><strong>BTC/USDT</strong><span>Spot</span></span>
-        <span class="mini-pill">Source <b>Database</b></span>
-        <span class="mini-pill">Mode <b>Paper</b></span>
-        <span class="mini-pill" id="range">2025-01-01 - 2025-08-28</span>
-      </div>
-      <div class="top-actions">
-        <button class="ghost">导出</button>
-        <button class="primary" id="runTop">运行回测</button>
-      </div>
-    </header>
+        <nav class="tabs" aria-label="工作台导航">
+          <button class="active">回测设计</button>
+          <button>行情数据</button>
+          <button>策略报告</button>
+          <button>AI 助手</button>
+        </nav>
+        <div class="top-actions">
+          <button type="button" class="ghost">导出报告</button>
+          <button type="button" id="runBacktestTop" class="blue">运行回测</button>
+        </div>
+      </header>
 
-    <section class="layout">
-      <nav class="rail" aria-label="主导航">
-        <button class="active" title="回测">BT</button>
-        <button title="策略">ST</button>
-        <button title="行情">MK</button>
-        <button title="监控">AL</button>
-        <button title="审计">AU</button>
-      </nav>
-
-      <section class="main">
-        <section class="ticker-grid">
-          <div class="quote">
-            <h1 id="price">$108,716</h1>
-            <p>BTC/USDT close · daily OHLCV · local repository</p>
-          </div>
-          <div class="stat"><span>24h 变化</span><strong id="m1">0.66%</strong></div>
-          <div class="stat"><span>区间收益</span><strong id="m2">16.40%</strong></div>
-          <div class="stat"><span>30D 年化波动</span><strong id="m3">22.18%</strong></div>
-          <div class="stat"><span>最大回撤</span><strong id="m4">-3.47%</strong></div>
-        </section>
-
-        <section class="chart-shell">
-          <div class="panel-head">
-            <div>
-              <h2>BTC/USDT Strategy Replay</h2>
-              <p>价格、策略净值、交易触发点同屏对照。</p>
-            </div>
-            <div class="tabs">
-              <button class="active">权益</button>
-              <button>信号</button>
-              <button>成本</button>
-            </div>
-          </div>
-          <div class="chart-wrap">
-            <div class="chart-badge"><span><b>Gold</b> close</span><span><b>Green</b> strategy</span><span><b>Dots</b> trades</span></div>
-            <canvas id="chart" width="1260" height="520"></canvas>
-          </div>
-          <div class="trade-log" id="tradeLog">
-            <div>Last signal: waiting</div>
-            <div>Position: flat</div>
-            <div>Cost: 26 bps round trip</div>
-            <div>Benchmark: buy-and-hold</div>
-          </div>
-        </section>
-
-        <section class="bottom-grid">
-          <form id="strategy" class="panel">
-            <div class="panel-head">
-              <div><h2>策略参数</h2><p>MA crossover + RSI risk filter</p></div>
-              <button class="primary" type="button" id="run">运行</button>
-            </div>
-            <div class="strategy-form">
-              <label>开始日期<input name="startDate" type="date" value="2025-01-15"></label>
-              <label>结束日期<input name="endDate" type="date" value="2025-08-28"></label>
-              <label>初始资金<input name="initialCapital" type="number" value="10000"></label>
-              <label>仓位比例<input name="positionSizing" type="number" value="1" min="0.1" max="1" step="0.1"></label>
-              <label>快均线<input name="fastWindow" type="number" value="12" min="2"></label>
-              <label>慢均线<input name="slowWindow" type="number" value="48" min="3"></label>
-              <label>RSI 周期<input name="rsiWindow" type="number" value="14" min="3"></label>
-              <label>RSI 上限<input name="rsiCeiling" type="number" value="72" min="45" max="95"></label>
-              <label>手续费 bps<input name="feeBps" type="number" value="8" min="0"></label>
-              <label>滑点 bps<input name="slippageBps" type="number" value="5" min="0"></label>
-            </div>
-          </form>
-
+      <section class="workspace">
+        <aside class="left-panel">
           <section class="panel">
             <div class="panel-head">
-              <div><h2>回测结果</h2><p id="state">已完成 · 参数可调整后重新运行</p></div>
+              <div><h2>数据源</h2><p>PostgreSQL · Binance Spot</p></div>
+              <span class="status-dot" aria-label="connected"></span>
             </div>
-            <div class="result-grid">
-              <div class="result"><span>最终净值</span><strong id="final">$11,222</strong></div>
-              <div class="result"><span>策略收益</span><strong id="ret">12.22%</strong></div>
-              <div class="result"><span>买入持有</span><strong id="hold">14.81%</strong></div>
-              <div class="result"><span>最大回撤</span><strong id="dd">-2.86%</strong></div>
-              <div class="result"><span>交易次数</span><strong id="trades">4</strong></div>
-              <div class="result"><span>样本量</span><strong id="sample">226</strong></div>
-            </div>
-            <div class="trades">
-              <h3>最近交易</h3>
-              <ul id="tradeList"></ul>
+            <div class="panel-body">
+              <div class="asset-card">
+                <div><span>交易对</span><strong>BTC/USDT</strong></div>
+                <em>已连接</em>
+              </div>
+              <label>数据区间<input id="dataRange" readonly value="加载中" /></label>
+              <div class="form-grid two">
+                <label>市场<select><option>Spot</option></select></label>
+                <label>周期<select><option>1D</option><option>4H</option></select></label>
+              </div>
+              <div class="price-card"><span>最新收盘价</span><strong id="lastPrice">-</strong></div>
             </div>
           </section>
-        </section>
-      </section>
 
-      <aside class="inspector">
-        <section class="panel">
-          <div class="panel-head">
-            <div><h2>大模型 API</h2><p id="modelStatus">未连接</p></div>
-          </div>
-          <form id="model" class="model-form">
-            <label>API 地址<input name="apiBaseUrl" placeholder="https://api.example.com/v1/chat/completions"></label>
-            <label>API Key<input name="apiKey" type="password" placeholder="sk-..."></label>
-            <label>模型名<input name="model" value="gpt-4.1-mini"></label>
-            <button class="primary full" type="submit">保存并校验</button>
+          <form id="strategyForm" class="panel">
+            <div class="panel-head"><div><h2>回测参数</h2><p>MA crossover + RSI filter</p></div></div>
+            <div class="panel-body">
+              <div class="form-grid two">
+                <label>开始日期<input name="startDate" type="date" value="2025-01-15" /></label>
+                <label>结束日期<input name="endDate" type="date" value="2025-08-28" /></label>
+              </div>
+              <div class="form-grid two">
+                <label>初始资金<input name="initialCapital" type="number" value="10000" min="1000" /></label>
+                <label>仓位比例<input name="positionSizing" type="number" value="1" min="0.1" max="1" step="0.1" /></label>
+              </div>
+              <div class="form-grid two">
+                <label>快均线<input name="fastWindow" type="number" value="12" min="2" /></label>
+                <label>慢均线<input name="slowWindow" type="number" value="48" min="3" /></label>
+              </div>
+              <div class="form-grid two">
+                <label>RSI 周期<input name="rsiWindow" type="number" value="14" min="3" /></label>
+                <label>RSI 上限<input name="rsiCeiling" type="number" value="72" min="45" max="95" /></label>
+              </div>
+              <div class="form-grid two">
+                <label>手续费 bps<input name="feeBps" type="number" value="8" min="0" /></label>
+                <label>滑点 bps<input name="slippageBps" type="number" value="5" min="0" /></label>
+              </div>
+            </div>
+            <div class="action-row">
+              <button id="runBacktest" class="primary" type="button">运行回测</button>
+              <button type="button">保存方案</button>
+            </div>
           </form>
+        </aside>
+
+        <section class="main-panel">
+          <section class="metric-strip">
+            <div class="quote-cell"><h1>BTC/USDT</h1><p>真实数据库行情 · 策略净值同屏对照</p></div>
+            <div class="metric"><span>24h 变化</span><strong id="return24h">-</strong></div>
+            <div class="metric"><span>区间收益</span><strong id="returnTotal">-</strong></div>
+            <div class="metric"><span>30D 年化波动</span><strong id="volatility">-</strong></div>
+            <div class="metric"><span>最大回撤</span><strong id="marketDrawdown">-</strong></div>
+          </section>
+
+          <section class="chart-panel">
+            <div class="panel-head">
+              <div><h2>策略回放图</h2><p>收盘价、策略权益曲线、买卖点共同展示</p></div>
+              <div class="chart-tabs"><span class="active">权益曲线</span><span>交易信号</span><span>成本影响</span></div>
+            </div>
+            <div class="chart-wrap">
+              <div class="legend"><span><i class="gold"></i>Close</span><span><i class="green"></i>Strategy</span><span>Dots: trades</span></div>
+              <canvas id="chart" width="1100" height="420"></canvas>
+            </div>
+          </section>
+
+          <section class="result-panel">
+            <div class="result-summary">
+              <div class="panel-head compact"><div><h2>回测结果</h2><p id="runState">尚未运行</p></div></div>
+              <div class="result-grid">
+                <div><span>最终净值</span><strong id="finalValue">-</strong></div>
+                <div><span>策略收益</span><strong id="strategyReturn">-</strong></div>
+                <div><span>买入持有</span><strong id="buyHoldReturn">-</strong></div>
+                <div><span>最大回撤</span><strong id="strategyDrawdown">-</strong></div>
+                <div><span>交易次数</span><strong id="trades">-</strong></div>
+                <div><span>样本量</span><strong id="sampleSize">-</strong></div>
+              </div>
+            </div>
+            <div class="trades"><h3>最近交易</h3><ul id="tradeList"></ul></div>
+          </section>
         </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <div><h2>AI 研究摘要</h2><p>基于最近一次回测生成</p></div>
-            <button id="digestBtn">生成</button>
-          </div>
-          <div id="digest" class="digest">
-            <p>运行回测后可生成带数据依据的研究摘要。</p>
-          </div>
-        </section>
+        <aside class="right-panel">
+          <section class="panel">
+            <div class="panel-head compact"><div><h2>大模型 API</h2><p id="modelStatus">未连接</p></div></div>
+            <form id="modelForm" class="panel-body">
+              <label>API 地址<input name="apiBaseUrl" placeholder="https://api.example.com/v1/chat/completions" /></label>
+              <label>API Key<input name="apiKey" type="password" placeholder="sk-..." /></label>
+              <label>模型名<input name="model" value="gpt-4.1-mini" /></label>
+              <button class="primary full" type="submit">保存并校验</button>
+            </form>
+          </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <div><h2>Playbook JSON</h2><p>crypto v0.1</p></div>
-          </div>
-          <div class="playbook"><pre id="playbook"></pre></div>
-        </section>
+          <section class="panel">
+            <div class="panel-head compact"><div><h2>AI 研究摘要</h2><p>基于最近一次回测生成</p></div><button id="generateDigest" type="button">生成</button></div>
+            <div id="digest" class="digest"><p>运行回测后可生成带数据依据的研究摘要。</p></div>
+          </section>
 
-        <section class="panel">
-          <div class="guardrails">
-            <strong>合规边界</strong><br>
-            仅用于研究与历史假设回测；不提供个性化买卖建议，不连接交易所执行真实交易。AI 输出必须展示数据依据、假设和限制。
-          </div>
-        </section>
-      </aside>
-    </section>
-  </main>
+          <section class="panel">
+            <div class="panel-head compact"><div><h2>Playbook JSON</h2><p>crypto v0.1</p></div></div>
+            <pre id="playbookPreview">{}</pre>
+          </section>
 
-  <script>
-    let candles = [];
-
-    const $ = (selector) => document.querySelector(selector);
-    const fmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
-    let result = null;
-
-    $('#run').addEventListener('click', run);
-    $('#runTop').addEventListener('click', run);
-    $('#strategy').addEventListener('change', draw);
-    bootstrap();
-
-    $('#model').addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const payload = Object.fromEntries(new FormData(event.target).entries());
-      const response = await fetch('/api/ai/config', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await response.json();
-      if (!data.ok) {
-        $('#modelStatus').textContent = data.error || '连接失败';
-        $('#modelStatus').className = 'negative';
-        return;
-      }
-      $('#modelStatus').textContent = `已连接 ${data.config.model} / ${data.config.apiKeyMasked}`;
-      $('#modelStatus').className = 'positive';
-    });
-
-    $('#digestBtn').addEventListener('click', async () => {
-      if (!result) await run();
-      const response = await fetch('/api/ai/digest', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ metrics: result.metrics || result })
-      });
-      const data = await response.json();
-      if (!data.ok) {
-        $('#digest').innerHTML = `<p class="negative">${data.error || '摘要生成失败'}</p>`;
-        return;
-      }
-      $('#digest').innerHTML = [
-        ...data.digest.map((line) => `<p>${escapeHtml(line)}</p>`),
-        `<p><strong>Evidence:</strong> ${data.evidence.map(escapeHtml).join(' / ')}</p>`
-      ].join('');
-    });
-
-    async function bootstrap() {
-      try {
-        const response = await fetch('/api/market/btcusdt');
-        const data = await response.json();
-        if (!data.candles) throw new Error(data.error || '无法读取 BTC/USDT 数据');
-        candles = data.candles;
-        $('#price').textContent = fmt.format(data.latest.close);
-        $('#range').textContent = `${data.range.start} - ${data.range.end}`;
-        $('#strategy').elements.startDate.value = data.range.start;
-        $('#strategy').elements.endDate.value = data.range.end;
-        setSigned('#m1', data.metrics.return24h);
-        setSigned('#m2', data.metrics.returnTotal);
-        setSigned('#m3', data.metrics.volatility30d);
-        setSigned('#m4', data.metrics.maxDrawdown);
-        await run();
-      } catch (error) {
-        $('#state').textContent = error.message;
-        $('#state').className = 'negative';
-      }
-    }
-
-    async function run() {
-      const payload = Object.fromEntries(new FormData($('#strategy')).entries());
-      $('#state').textContent = '运行中...';
-      const response = await fetch('/api/backtests', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await response.json();
-      if (!data.ok) {
-        $('#state').textContent = data.error || '回测失败';
-        $('#state').className = 'negative';
-        return;
-      }
-      result = data;
-      result.curve = data.equityCurve || data.curve || [];
-      result.sample = data.metrics.sampleSize;
-      result.final = data.metrics.finalValue;
-      result.ret = data.metrics.totalReturn;
-      result.hold = data.metrics.buyHoldReturn;
-      result.dd = data.metrics.maxDrawdown;
-      renderResult();
-      draw();
-    }
-
-    function renderResult() {
-      $('#final').textContent = fmt.format(result.final);
-      setSigned('#ret', result.ret);
-      setSigned('#hold', result.hold);
-      setSigned('#dd', result.dd);
-      $('#trades').textContent = result.trades.length;
-      $('#sample').textContent = result.sample;
-      $('#state').textContent = '已完成 · ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
-
-      const last = result.trades.at(-1);
-      $('#tradeLog').innerHTML = `
-        <div>Last signal: ${last ? `${last.date} ${last.side}` : 'none'}</div>
-        <div>Position: ${last && last.side === 'BUY' ? 'long' : 'flat'}</div>
-        <div>Cost: ${(result.config.feeBps + result.config.slippageBps) * 2} bps round trip</div>
-        <div>Benchmark: buy-and-hold</div>
-      `;
-
-      $('#tradeList').innerHTML = result.trades.slice(-6).reverse().map((trade) => `
-        <li><span>${trade.date} · ${trade.side} · ${trade.reason}</span><strong>${fmt.format(trade.price)}</strong></li>
-      `).join('') || '<li><span>当前参数未触发交易</span><strong>-</strong></li>';
-
-      $('#playbook').textContent = JSON.stringify(result.playbook, null, 2);
-    }
-
-    function draw() {
-      const canvas = $('#chart');
-      const ctx = canvas.getContext('2d');
-      const width = canvas.width;
-      const height = canvas.height;
-      ctx.clearRect(0, 0, width, height);
-      ctx.fillStyle = '#0b1119';
-      ctx.fillRect(0, 0, width, height);
-      drawGrid(ctx, width, height);
-      drawSeries(ctx, candles.map((item) => ({ value: item.close })), '#f5b84b', width, height, 2.2);
-      if (result) {
-        drawSeries(ctx, result.curve.map((item) => ({ value: item.value })), '#30d18c', width, height, 2.4);
-        drawTrades(ctx, result, width, height);
-      }
-    }
-
-    function drawGrid(ctx, width, height) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
-      ctx.lineWidth = 1;
-      for (let i = 1; i < 6; i += 1) {
-        const y = height / 6 * i;
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(width, y);
-        ctx.stroke();
-      }
-      for (let i = 1; i < 10; i += 1) {
-        const x = width / 10 * i;
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, height);
-        ctx.stroke();
-      }
-    }
-
-    function drawSeries(ctx, series, color, width, height, lineWidth) {
-      const values = series.map((point) => point.value);
-      const min = Math.min(...values);
-      const max = Math.max(...values);
-      const pad = 30;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = lineWidth;
-      ctx.beginPath();
-      series.forEach((point, index) => {
-        const x = pad + index / (series.length - 1) * (width - pad * 2);
-        const y = height - pad - (point.value - min) / Math.max(1, max - min) * (height - pad * 2);
-        if (index === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-    }
-
-    function drawTrades(ctx, data, width, height) {
-      const values = data.curve.map((point) => point.value);
-      const min = Math.min(...values);
-      const max = Math.max(...values);
-      const pad = 30;
-      data.trades.forEach((trade) => {
-        const point = data.curve[trade.index];
-        const x = pad + trade.index / (data.curve.length - 1) * (width - pad * 2);
-        const y = height - pad - (point.value - min) / Math.max(1, max - min) * (height - pad * 2);
-        ctx.fillStyle = trade.side === 'BUY' ? '#30d18c' : '#ff6262';
-        ctx.beginPath();
-        ctx.arc(x, y, 5, 0, Math.PI * 2);
-        ctx.fill();
-      });
-    }
-
-    function sma(values, index, windowSize) {
-      if (index < windowSize - 1 || index < 0) return null;
-      return values.slice(index - windowSize + 1, index + 1).reduce((a, b) => a + b, 0) / windowSize;
-    }
-
-    function rsi(values, index, windowSize) {
-      if (index < windowSize) return 50;
-      let gains = 0;
-      let losses = 0;
-      for (let cursor = index - windowSize + 1; cursor <= index; cursor += 1) {
-        const change = values[cursor] - values[cursor - 1];
-        if (change >= 0) gains += change;
-        else losses -= change;
-      }
-      return losses === 0 ? 100 : 100 - 100 / (1 + gains / losses);
-    }
-
-    function maxdd(values) {
-      let peak = values[0];
-      let maxDrawdown = 0;
-      values.forEach((value) => {
-        peak = Math.max(peak, value);
-        maxDrawdown = Math.min(maxDrawdown, value / peak - 1);
-      });
-      return maxDrawdown;
-    }
-
-    function pct(value) { return (value * 100).toFixed(2) + '%'; }
-
-    function setSigned(selector, value) {
-      const element = $(selector);
-      element.textContent = pct(value);
-      element.classList.toggle('positive', value >= 0);
-      element.classList.toggle('negative', value < 0);
-    }
-
-    function escapeHtml(value) {
-      return String(value)
-        .replaceAll('&', '&amp;')
-        .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;')
-        .replaceAll('"', '&quot;')
-        .replaceAll("'", '&#039;');
-    }
-  </script>
-</body>
+          <section class="panel guardrails"><h2>边界</h2><p>仅用于研究与假设回测，不提供个性化买卖建议，不执行真实交易。AI 输出必须展示数据依据、假设和限制。</p></section>
+        </aside>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
 </html>

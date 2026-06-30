@@ -43,6 +43,7 @@ await ensureAppSchema();
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host}`);
+    const currentUser = getCurrentUser(req);
 
     if (url.pathname === '/api/health') {
       const db = await getDbHealth();
@@ -51,7 +52,8 @@ const server = createServer(async (req, res) => {
 
     if (url.pathname === '/api/market/btcusdt') {
       const candles = await loadBtcUsdtDaily();
-      return sendJson(res, buildMarketSnapshot(candles));
+      const subscriptionRefresh = await refreshSubscribedStrategies(candles);
+      return sendJson(res, { ...buildMarketSnapshot(candles), subscriptionRefresh });
     }
 
     if (url.pathname === '/api/backtests' && req.method === 'POST') {
@@ -108,20 +110,20 @@ const server = createServer(async (req, res) => {
 
     if (url.pathname === '/api/ai/strategy' && req.method === 'POST') {
       const body = await readJson(req);
-      const session = await ensureStrategySession(body.sessionId, body.prompt || '');
+      const session = await ensureStrategySession(body.sessionId, body.prompt || '', currentUser);
       await saveSessionMessage(session.sessionId, 'user', body.prompt || '');
       try {
         const candles = await loadBtcUsdtDaily();
         const manifest = buildUpgooseDataManifest(candles);
         const generated = await generateStrategyFromPrompt(body.prompt || '', candles, manifest);
-        const config = normalizeBacktestRequest(requireGeneratedConfig(generated.config, generated.raw), candles);
+        const config = normalizeExecutableBacktestConfig(requireGeneratedConfig(generated.config, generated.raw), candles);
         const backtest = runBacktest(candles, config);
         const report = generated.upgoose
           ? buildUpgooseBacktestReport(manifest, generated.upgoose.strategySpec, generated.upgoose.executionPlan, backtest)
           : null;
-        await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
-        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report });
-        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest, upgoose: report });
+        const run = await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report, runId: run.runId });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, runId: run.runId, strategy: generated, backtest, upgoose: report });
       } catch (error) {
         if (!body.allowFallback) {
           await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error) });
@@ -132,19 +134,19 @@ const server = createServer(async (req, res) => {
 
     if (url.pathname === '/api/ai/strategy/direct' && req.method === 'POST') {
       const body = await readJson(req);
-      const session = await ensureStrategySession(body.sessionId, body.prompt || '');
+      const session = await ensureStrategySession(body.sessionId, body.prompt || '', currentUser);
       try {
         const candles = await loadBtcUsdtDaily();
         const manifest = buildUpgooseDataManifest(candles);
         const generated = normalizeExternalStrategy(body.strategy, body.raw || '', body.model || modelConfig.model, manifest);
-        const config = normalizeBacktestRequest(requireGeneratedConfig(generated.config, generated.raw), candles);
+        const config = normalizeExecutableBacktestConfig(requireGeneratedConfig(generated.config, generated.raw), candles);
         const backtest = runBacktest(candles, config);
         const report = generated.upgoose
           ? buildUpgooseBacktestReport(manifest, generated.upgoose.strategySpec, generated.upgoose.executionPlan, backtest)
           : null;
-        await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
-        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report, source: 'browser_direct' });
-        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest, upgoose: report });
+        const run = await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report, source: 'browser_direct', runId: run.runId });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, runId: run.runId, strategy: generated, backtest, upgoose: report });
       } catch (error) {
         await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error), source: 'browser_direct' });
         throw error;
@@ -152,20 +154,73 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/sessions' && req.method === 'GET') {
-      return sendJson(res, { ok: true, sessions: await listStrategySessions() });
+      return sendJson(res, { ok: true, sessions: await listStrategySessions(currentUser) });
     }
 
     if (url.pathname.startsWith('/api/sessions/') && req.method === 'GET') {
       const sessionId = decodeURIComponent(url.pathname.replace('/api/sessions/', ''));
-      const detail = await loadStrategySession(sessionId);
+      const detail = await loadStrategySession(sessionId, currentUser);
       if (!detail.session) return sendJson(res, { ok: false, error: '策略记录不存在' }, 404);
       return sendJson(res, { ok: true, ...detail });
     }
 
     if (url.pathname.startsWith('/api/sessions/') && req.method === 'DELETE') {
       const sessionId = decodeURIComponent(url.pathname.replace('/api/sessions/', ''));
-      await deleteStrategySession(sessionId);
+      await deleteStrategySession(sessionId, currentUser);
       return sendJson(res, { ok: true });
+    }
+
+    const publishMatch = url.pathname.match(/^\/api\/strategy-runs\/([^/]+)\/publish$/);
+    if (publishMatch && req.method === 'POST') {
+      const body = await readJson(req);
+      const strategy = await publishStrategyRun(decodeURIComponent(publishMatch[1]), body, currentUser);
+      return sendJson(res, { ok: true, strategy });
+    }
+
+    const unpublishMatch = url.pathname.match(/^\/api\/strategies\/([^/]+)\/unpublish$/);
+    if (unpublishMatch && req.method === 'POST') {
+      const strategy = await unpublishStrategy(decodeURIComponent(unpublishMatch[1]), currentUser);
+      return sendJson(res, { ok: true, strategy });
+    }
+
+    const strategyPatchMatch = url.pathname.match(/^\/api\/strategies\/([^/]+)$/);
+    if (strategyPatchMatch && req.method === 'PATCH') {
+      const body = await readJson(req);
+      const strategy = await updateStrategyMetadata(decodeURIComponent(strategyPatchMatch[1]), body, currentUser);
+      return sendJson(res, { ok: true, strategy });
+    }
+
+    if (url.pathname === '/api/marketplace/strategies' && req.method === 'GET') {
+      return sendJson(res, { ok: true, strategies: await listMarketplaceStrategies(currentUser) });
+    }
+
+    const subscribeMatch = url.pathname.match(/^\/api\/marketplace\/strategies\/([^/]+)\/subscribe$/);
+    if (subscribeMatch && req.method === 'POST') {
+      const candles = await loadBtcUsdtDaily();
+      const subscription = await subscribeToStrategy(decodeURIComponent(subscribeMatch[1]), currentUser, candles);
+      return sendJson(res, { ok: true, subscription });
+    }
+
+    if (subscribeMatch && req.method === 'DELETE') {
+      const subscription = await unsubscribeFromStrategy(decodeURIComponent(subscribeMatch[1]), currentUser);
+      return sendJson(res, { ok: true, subscription });
+    }
+
+    if (url.pathname === '/api/subscriptions' && req.method === 'GET') {
+      return sendJson(res, { ok: true, subscriptions: await listUserSubscriptions(currentUser) });
+    }
+
+    if (url.pathname === '/api/subscriptions/refresh' && req.method === 'POST') {
+      const candles = await loadBtcUsdtDaily();
+      const result = await refreshSubscribedStrategies(candles, { force: true, user: currentUser });
+      return sendJson(res, { ok: true, ...result });
+    }
+
+    const marketplaceMatch = url.pathname.match(/^\/api\/marketplace\/strategies\/([^/]+)$/);
+    if (marketplaceMatch && req.method === 'GET') {
+      const strategy = await loadMarketplaceStrategy(decodeURIComponent(marketplaceMatch[1]), currentUser);
+      if (!strategy) return sendJson(res, { ok: false, error: '策略不存在或尚未公开' }, 404);
+      return sendJson(res, { ok: true, strategy });
     }
 
     if (url.pathname === '/api/ai/digest' && req.method === 'POST') {
@@ -304,9 +359,65 @@ async function ensureAppSchema() {
       created_at timestamptz not null default now()
     );
 
+    create table if not exists public.strategies (
+      strategy_id text primary key,
+      owner_user_id text not null references public.app_users(user_id),
+      source_session_id text references public.strategy_sessions(session_id) on delete set null,
+      source_run_id text unique references public.strategy_runs(run_id) on delete set null,
+      visibility text not null default 'private' check (visibility in ('private', 'public')),
+      title text not null,
+      description text not null default '',
+      symbol text not null default 'BTC/USDT',
+      engine text,
+      strategy jsonb not null,
+      backtest jsonb not null,
+      upgoose_report jsonb,
+      playbook jsonb,
+      metrics jsonb,
+      published_at timestamptz,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now()
+    );
+
+    create table if not exists public.strategy_subscriptions (
+      subscription_id text primary key,
+      user_id text not null references public.app_users(user_id),
+      strategy_id text not null references public.strategies(strategy_id) on delete cascade,
+      status text not null default 'active' check (status in ('active', 'paused')),
+      last_market_import_id text,
+      last_result_id text,
+      last_run_at timestamptz,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      unique (user_id, strategy_id)
+    );
+
+    create table if not exists public.strategy_subscription_results (
+      result_id text primary key,
+      subscription_id text not null references public.strategy_subscriptions(subscription_id) on delete cascade,
+      strategy_id text not null references public.strategies(strategy_id) on delete cascade,
+      user_id text not null references public.app_users(user_id),
+      market_import_id text,
+      market_as_of text,
+      backtest jsonb not null,
+      metrics jsonb,
+      created_at timestamptz not null default now()
+    );
+
     create index if not exists idx_strategy_sessions_user_updated on public.strategy_sessions(user_id, updated_at desc);
     create index if not exists idx_strategy_messages_session_created on public.strategy_messages(session_id, created_at asc);
     create index if not exists idx_strategy_runs_session_created on public.strategy_runs(session_id, created_at desc);
+    create index if not exists idx_strategies_visibility_updated on public.strategies(visibility, updated_at desc);
+    create index if not exists idx_strategies_owner_updated on public.strategies(owner_user_id, updated_at desc);
+    alter table public.strategies add column if not exists cache_market_import_id text;
+    alter table public.strategies add column if not exists cache_market_as_of text;
+    alter table public.strategies add column if not exists cache_calculated_at timestamptz;
+    alter table public.strategies add column if not exists cache_error text;
+
+    create index if not exists idx_strategy_subscriptions_user_updated on public.strategy_subscriptions(user_id, updated_at desc);
+    create index if not exists idx_strategy_subscriptions_strategy on public.strategy_subscriptions(strategy_id, status);
+    create index if not exists idx_strategy_subscription_results_subscription_created on public.strategy_subscription_results(subscription_id, created_at desc);
+    create index if not exists idx_strategies_cache_import on public.strategies(visibility, cache_market_import_id);
 
     insert into public.app_users (user_id, display_name, auth_provider, external_subject)
     values ('anonymous', 'Anonymous User', 'anonymous', 'anonymous')
@@ -314,12 +425,16 @@ async function ensureAppSchema() {
   `);
 }
 
-async function ensureStrategySession(sessionId, prompt) {
+function getCurrentUser(_req) {
+  return { userId: 'anonymous', displayName: 'Anonymous User' };
+}
+
+async function ensureStrategySession(sessionId, prompt, user = getCurrentUser()) {
   const safeSessionId = String(sessionId || '').trim() || `session-${randomUUID()}`;
   const title = deriveSessionTitle(prompt);
   await psqlExec(`
     insert into public.strategy_sessions (session_id, user_id, title, model, api_base_url)
-    values (${sqlLiteral(safeSessionId)}, 'anonymous', ${sqlLiteral(title)}, ${sqlLiteral(modelConfig.model)}, ${sqlLiteral(modelConfig.apiBaseUrl)})
+    values (${sqlLiteral(safeSessionId)}, ${sqlLiteral(user.userId)}, ${sqlLiteral(title)}, ${sqlLiteral(modelConfig.model)}, ${sqlLiteral(modelConfig.apiBaseUrl)})
     on conflict (session_id) do update set
       title = case when public.strategy_sessions.title = '新策略会话' then excluded.title else public.strategy_sessions.title end,
       model = excluded.model,
@@ -338,17 +453,19 @@ async function saveSessionMessage(sessionId, role, content, payload = null) {
 }
 
 async function saveStrategyRun(sessionId, prompt, strategy, backtest) {
+  const runId = `run-${randomUUID()}`;
   await psqlExec(`
     insert into public.strategy_runs (run_id, session_id, user_prompt, strategy, backtest)
-    values (${sqlLiteral(`run-${randomUUID()}`)}, ${sqlLiteral(sessionId)}, ${sqlLiteral(prompt)}, ${jsonLiteral(strategy)}, ${jsonLiteral(backtest)});
+    values (${sqlLiteral(runId)}, ${sqlLiteral(sessionId)}, ${sqlLiteral(prompt)}, ${jsonLiteral(strategy)}, ${jsonLiteral(backtest)});
   `);
+  return { runId };
 }
 
-async function deleteStrategySession(sessionId) {
-  await psqlExec(`delete from public.strategy_sessions where user_id = 'anonymous' and session_id = ${sqlLiteral(sessionId)};`);
+async function deleteStrategySession(sessionId, user = getCurrentUser()) {
+  await psqlExec(`delete from public.strategy_sessions where user_id = ${sqlLiteral(user.userId)} and session_id = ${sqlLiteral(sessionId)};`);
 }
 
-async function listStrategySessions() {
+async function listStrategySessions(user = getCurrentUser()) {
   return psqlRows(`
     select s.session_id, s.title, s.status, s.symbol, s.model, s.api_base_url,
       s.created_at::text, s.updated_at::text,
@@ -361,18 +478,18 @@ async function listStrategySessions() {
       from public.strategy_messages
       group by session_id
     ) latest on latest.session_id = s.session_id
-    where s.user_id = 'anonymous'
+    where s.user_id = ${sqlLiteral(user.userId)}
     group by s.session_id, latest.last_message_at
     order by s.updated_at desc
     limit 50
   `);
 }
 
-async function loadStrategySession(sessionId) {
+async function loadStrategySession(sessionId, user = getCurrentUser()) {
   const sessions = await psqlRows(`
     select session_id, title, status, symbol, model, api_base_url, created_at::text, updated_at::text
     from public.strategy_sessions
-    where user_id = 'anonymous' and session_id = ${sqlLiteral(sessionId)}
+    where user_id = ${sqlLiteral(user.userId)} and session_id = ${sqlLiteral(sessionId)}
     limit 1
   `);
   const session = sessions[0] || null;
@@ -385,10 +502,12 @@ async function loadStrategySession(sessionId) {
     order by created_at asc
   `);
   const runs = await psqlRows(`
-    select run_id, user_prompt, strategy::text as strategy, backtest::text as backtest, created_at::text
-    from public.strategy_runs
-    where session_id = ${sqlLiteral(sessionId)}
-    order by created_at desc
+    select r.run_id, r.user_prompt, r.strategy::text as strategy, r.backtest::text as backtest, r.created_at::text,
+      st.strategy_id as published_strategy_id, st.visibility as published_visibility, st.published_at::text as published_at
+    from public.strategy_runs r
+    left join public.strategies st on st.source_run_id = r.run_id
+    where r.session_id = ${sqlLiteral(sessionId)}
+    order by r.created_at desc
     limit 1
   `);
   const latestRun = runs[0]
@@ -399,6 +518,283 @@ async function loadStrategySession(sessionId) {
     session,
     messages: messages.map((message) => ({ ...message, payload: parseJsonText(message.payload) })),
     latestRun,
+  };
+}
+
+async function publishStrategyRun(runId, body = {}, user = getCurrentUser()) {
+  const rows = await psqlRows(`
+    select r.run_id, r.session_id, r.user_prompt, r.strategy::text as strategy, r.backtest::text as backtest,
+      s.user_id, s.title as session_title
+    from public.strategy_runs r
+    join public.strategy_sessions s on s.session_id = r.session_id
+    where r.run_id = ${sqlLiteral(runId)}
+    limit 1
+  `);
+  const row = rows[0];
+  if (!row || row.user_id !== user.userId) throw new Error('没有权限发布这个回测。');
+
+  const strategy = parseJsonText(row.strategy);
+  const backtest = parseJsonText(row.backtest);
+  if (!backtest?.ok) throw new Error('只能发布成功完成的回测。');
+  const strategyId = `strategy-${randomUUID()}`;
+  const title = String(body.title || strategy?.name || row.session_title || 'Untitled Strategy').trim().slice(0, 120);
+  const description = String(body.description || strategy?.summary || '').trim().slice(0, 600);
+  const upgooseReport = strategy?.upgooseReport || strategy?.upgoose?.report || null;
+  const playbook = backtest?.playbook || null;
+  const metrics = backtest?.metrics || null;
+  const engine = backtest?.config?.engine || strategy?.config?.engine || 'btc_usdt_ma_rsi_v1';
+
+  await psqlExec(`
+    insert into public.strategies (
+      strategy_id, owner_user_id, source_session_id, source_run_id, visibility, title, description,
+      symbol, engine, strategy, backtest, upgoose_report, playbook, metrics, published_at, updated_at
+    ) values (
+      ${sqlLiteral(strategyId)}, ${sqlLiteral(user.userId)}, ${sqlLiteral(row.session_id)}, ${sqlLiteral(row.run_id)}, 'public',
+      ${sqlLiteral(title)}, ${sqlLiteral(description)}, 'BTC/USDT', ${sqlLiteral(engine)}, ${jsonLiteral(strategy)}, ${jsonLiteral(backtest)},
+      ${jsonLiteral(upgooseReport)}, ${jsonLiteral(playbook)}, ${jsonLiteral(metrics)}, now(), now()
+    )
+    on conflict (source_run_id) do update set
+      visibility = 'public',
+      title = excluded.title,
+      description = excluded.description,
+      strategy = excluded.strategy,
+      backtest = excluded.backtest,
+      upgoose_report = excluded.upgoose_report,
+      playbook = excluded.playbook,
+      metrics = excluded.metrics,
+      published_at = coalesce(public.strategies.published_at, now()),
+      updated_at = now();
+  `);
+  await refreshSubscribedStrategies(await loadBtcUsdtDaily(), { force: true });
+  const published = await loadStrategyByRunId(row.run_id, user);
+  if (!published) throw new Error('策略发布后读取失败。');
+  return published;
+}
+
+async function unpublishStrategy(strategyId, user = getCurrentUser()) {
+  await psqlExec(`
+    update public.strategies
+    set visibility = 'private', updated_at = now()
+    where strategy_id = ${sqlLiteral(strategyId)} and owner_user_id = ${sqlLiteral(user.userId)};
+  `);
+  const strategy = await loadOwnedStrategy(strategyId, user);
+  if (!strategy) throw new Error('策略不存在或没有权限。');
+  return strategy;
+}
+
+async function updateStrategyMetadata(strategyId, body = {}, user = getCurrentUser()) {
+  await psqlExec(`
+    update public.strategies
+    set title = coalesce(${sqlLiteral(String(body.title || '').trim() || null)}, title),
+      description = coalesce(${sqlLiteral(String(body.description || '').trim() || null)}, description),
+      updated_at = now()
+    where strategy_id = ${sqlLiteral(strategyId)} and owner_user_id = ${sqlLiteral(user.userId)};
+  `);
+  const strategy = await loadOwnedStrategy(strategyId, user);
+  if (!strategy) throw new Error('策略不存在或没有权限。');
+  return strategy;
+}
+
+async function listMarketplaceStrategies(user = getCurrentUser()) {
+  const rows = await psqlRows(`
+    select st.strategy_id, st.owner_user_id, st.title, st.description, st.symbol, st.engine, st.visibility,
+      st.metrics::text as metrics, st.cache_market_import_id, st.cache_market_as_of, st.cache_calculated_at::text, st.cache_error,
+      st.published_at::text, st.updated_at::text,
+      sub.subscription_id, sub.status as subscription_status,
+      case when st.owner_user_id = ${sqlLiteral(user.userId)} then true else false end as is_owner
+    from public.strategies st
+    left join public.strategy_subscriptions sub on sub.strategy_id = st.strategy_id and sub.user_id = ${sqlLiteral(user.userId)}
+    where st.visibility = 'public'
+    order by st.published_at desc nulls last, st.updated_at desc
+    limit 100
+  `);
+  return rows.map(formatStrategySummaryRow);
+}
+
+async function loadMarketplaceStrategy(strategyId, user = getCurrentUser()) {
+  const rows = await psqlRows(`
+    select st.strategy_id, st.owner_user_id, st.source_run_id, st.title, st.description, st.symbol, st.engine, st.visibility,
+      st.strategy::text as strategy, st.backtest::text as backtest, st.upgoose_report::text as upgoose_report,
+      st.playbook::text as playbook, st.metrics::text as metrics, st.cache_market_import_id, st.cache_market_as_of,
+      st.cache_calculated_at::text, st.cache_error, st.published_at::text, st.updated_at::text,
+      sub.subscription_id, sub.status as subscription_status,
+      case when st.owner_user_id = ${sqlLiteral(user.userId)} then true else false end as is_owner
+    from public.strategies st
+    left join public.strategy_subscriptions sub on sub.strategy_id = st.strategy_id and sub.user_id = ${sqlLiteral(user.userId)}
+    where st.strategy_id = ${sqlLiteral(strategyId)}
+      and (st.visibility = 'public' or st.owner_user_id = ${sqlLiteral(user.userId)})
+    limit 1
+  `);
+  return rows[0] ? formatStrategyDetailRow(rows[0]) : null;
+}
+
+async function loadStrategyByRunId(runId, user = getCurrentUser()) {
+  const rows = await psqlRows(`
+    select strategy_id, owner_user_id, source_run_id, title, description, symbol, engine, visibility,
+      strategy::text as strategy, backtest::text as backtest, upgoose_report::text as upgoose_report,
+      playbook::text as playbook, metrics::text as metrics, published_at::text, updated_at::text,
+      true as is_owner
+    from public.strategies
+    where source_run_id = ${sqlLiteral(runId)} and owner_user_id = ${sqlLiteral(user.userId)}
+    limit 1
+  `);
+  return rows[0] ? formatStrategyDetailRow(rows[0]) : null;
+}
+
+async function loadOwnedStrategy(strategyId, user = getCurrentUser()) {
+  const rows = await psqlRows(`
+    select strategy_id, owner_user_id, source_run_id, title, description, symbol, engine, visibility,
+      strategy::text as strategy, backtest::text as backtest, upgoose_report::text as upgoose_report,
+      playbook::text as playbook, metrics::text as metrics, published_at::text, updated_at::text,
+      true as is_owner
+    from public.strategies
+    where strategy_id = ${sqlLiteral(strategyId)} and owner_user_id = ${sqlLiteral(user.userId)}
+    limit 1
+  `);
+  return rows[0] ? formatStrategyDetailRow(rows[0]) : null;
+}
+
+async function subscribeToStrategy(strategyId, user = getCurrentUser(), candles = null) {
+  const strategy = await loadMarketplaceStrategy(strategyId, user);
+  if (!strategy || strategy.visibility !== 'public') throw new Error('只能订阅公开策略。');
+  const subscriptionId = `sub-${randomUUID()}`;
+  await psqlExec(`
+    insert into public.strategy_subscriptions (subscription_id, user_id, strategy_id, status, updated_at)
+    values (${sqlLiteral(subscriptionId)}, ${sqlLiteral(user.userId)}, ${sqlLiteral(strategyId)}, 'active', now())
+    on conflict (user_id, strategy_id) do update set status = 'active', updated_at = now();
+  `);
+  const refreshed = await refreshSubscribedStrategies(candles || await loadBtcUsdtDaily(), { force: true, user, strategyId });
+  const subscriptions = await listUserSubscriptions(user, strategyId);
+  return { ...(subscriptions[0] || {}), refresh: refreshed };
+}
+
+async function unsubscribeFromStrategy(strategyId, user = getCurrentUser()) {
+  await psqlExec(`
+    update public.strategy_subscriptions
+    set status = 'paused', updated_at = now()
+    where user_id = ${sqlLiteral(user.userId)} and strategy_id = ${sqlLiteral(strategyId)};
+  `);
+  const subscriptions = await listUserSubscriptions(user, strategyId);
+  if (!subscriptions[0]) throw new Error('订阅不存在。');
+  return subscriptions[0];
+}
+
+async function listUserSubscriptions(user = getCurrentUser(), strategyId = '') {
+  const rows = await psqlRows(`
+    select sub.subscription_id, sub.strategy_id, sub.status, sub.last_run_at::text, sub.last_market_import_id,
+      st.title, st.description, st.symbol, st.engine, st.visibility, st.backtest::text as latest_backtest,
+      st.metrics::text as latest_metrics, st.cache_market_as_of as latest_market_as_of, st.cache_calculated_at::text as latest_result_at,
+      st.cache_error
+    from public.strategy_subscriptions sub
+    join public.strategies st on st.strategy_id = sub.strategy_id
+    where sub.user_id = ${sqlLiteral(user.userId)}
+      ${strategyId ? `and sub.strategy_id = ${sqlLiteral(strategyId)}` : ''}
+    order by sub.updated_at desc
+    limit 100
+  `);
+  return rows.map((row) => ({
+    ...row,
+    is_subscribed: row.status === 'active',
+    latest_result: row.latest_backtest ? {
+      backtest: parseJsonText(row.latest_backtest),
+      metrics: parseJsonText(row.latest_metrics),
+      market_as_of: row.latest_market_as_of,
+      created_at: row.latest_result_at,
+      error: row.cache_error || '',
+    } : null,
+  }));
+}
+
+async function refreshSubscribedStrategies(candles, options = {}) {
+  const force = Boolean(options.force);
+  const marketImportId = latestMarketImportId(candles);
+  const marketAsOf = candles.at(-1)?.time || '';
+  const rows = await psqlRows(`
+    select strategy_id, strategy::text as strategy, cache_market_import_id
+    from public.strategies
+    where visibility = 'public'
+      ${options.strategyId ? `and strategy_id = ${sqlLiteral(options.strategyId)}` : ''}
+      ${force ? '' : `and coalesce(cache_market_import_id, '') <> ${sqlLiteral(marketImportId)}`}
+    order by published_at asc nulls last, updated_at asc
+    limit 200
+  `);
+  const updated = [];
+  const failed = [];
+  for (const row of rows) {
+    try {
+      const strategy = parseJsonText(row.strategy);
+      const backtest = runPublishedStrategyBacktest(strategy, candles);
+      await psqlExec(`
+        update public.strategies
+        set backtest = ${jsonLiteral(backtest)},
+          metrics = ${jsonLiteral(backtest.metrics || null)},
+          playbook = ${jsonLiteral(backtest.playbook || null)},
+          cache_market_import_id = ${sqlLiteral(marketImportId)},
+          cache_market_as_of = ${sqlLiteral(marketAsOf)},
+          cache_calculated_at = now(),
+          cache_error = null,
+          updated_at = now()
+        where strategy_id = ${sqlLiteral(row.strategy_id)};
+      `);
+      await psqlExec(`
+        update public.strategy_subscriptions
+        set last_market_import_id = ${sqlLiteral(marketImportId)}, last_run_at = now(), updated_at = now()
+        where strategy_id = ${sqlLiteral(row.strategy_id)} and status = 'active';
+      `);
+      updated.push({ strategyId: row.strategy_id, ok: backtest.ok, marketAsOf });
+    } catch (error) {
+      const message = error.message || String(error);
+      await psqlExec(`
+        update public.strategies
+        set cache_market_import_id = ${sqlLiteral(marketImportId)},
+          cache_market_as_of = ${sqlLiteral(marketAsOf)},
+          cache_calculated_at = now(),
+          cache_error = ${sqlLiteral(message)},
+          updated_at = now()
+        where strategy_id = ${sqlLiteral(row.strategy_id)};
+      `);
+      failed.push({ strategyId: row.strategy_id, error: message });
+    }
+  }
+  return { updated, failed, marketImportId, marketAsOf };
+}
+
+function runPublishedStrategyBacktest(strategy, candles) {
+  const config = normalizeExecutableBacktestConfig(requireGeneratedConfig(strategy?.config, strategy?.raw || ''), candles);
+  return runBacktest(candles, config);
+}
+
+function latestMarketImportId(candles) {
+  return String(candles.at(-1)?.import?.importId || candles[0]?.import?.importId || candles.at(-1)?.time || 'unknown');
+}
+
+function formatStrategySummaryRow(row) {
+  const subscription = row.subscription_id ? {
+    subscription_id: row.subscription_id,
+    status: row.subscription_status,
+  } : null;
+  return {
+    ...row,
+    is_owner: row.is_owner === true || row.is_owner === 't' || row.is_owner === 'true',
+    is_subscribed: Boolean(subscription && subscription.status === 'active'),
+    metrics: parseJsonText(row.metrics),
+    cache: {
+      market_import_id: row.cache_market_import_id || '',
+      market_as_of: row.cache_market_as_of || '',
+      calculated_at: row.cache_calculated_at || '',
+      error: row.cache_error || '',
+    },
+    subscription,
+  };
+}
+
+function formatStrategyDetailRow(row) {
+  return {
+    ...formatStrategySummaryRow(row),
+    strategy: parseJsonText(row.strategy),
+    backtest: parseJsonText(row.backtest),
+    upgoose_report: parseJsonText(row.upgoose_report),
+    playbook: parseJsonText(row.playbook),
   };
 }
 
@@ -486,7 +882,27 @@ function normalizeBacktestRequest(body, candles) {
   };
 }
 
+function normalizeExecutableBacktestConfig(body, candles) {
+  if (body?.engine === 'upgoose_custom_v1') {
+    return {
+      ...body,
+      symbol: 'BTC/USDT',
+      startDate: body.startDate || candles[0].time,
+      endDate: body.endDate || candles.at(-1).time,
+      initialCapital: Number(body.initialCapital || 10000),
+      feeBps: clamp(Number(body.feeBps ?? 8), 0, 100),
+      slippageBps: clamp(Number(body.slippageBps ?? 5), 0, 100),
+      positionSizing: clamp(Number(body.positionSizing || 1), 0.01, 1),
+      indicators: Array.isArray(body.indicators) ? body.indicators : [],
+      rules: body.rules && typeof body.rules === 'object' ? body.rules : {},
+      risk: body.risk && typeof body.risk === 'object' ? body.risk : {},
+    };
+  }
+  return normalizeBacktestRequest(body || {}, candles);
+}
+
 function runBacktest(candles, config) {
+  if (config.engine === 'upgoose_custom_v1') return runCustomUpgooseBacktest(candles, config);
   const sample = candles.filter((row) => row.time >= config.startDate && row.time <= config.endDate);
   if (sample.length < config.slowWindow + 2) {
     return { ok: false, error: '样本不足，请扩大回测区间或缩短慢均线窗口。', sampleSize: sample.length };
@@ -563,7 +979,237 @@ function runBacktest(candles, config) {
   };
 }
 
+function runCustomUpgooseBacktest(candles, config) {
+  const sample = candles.filter((row) => row.time >= config.startDate && row.time <= config.endDate);
+  const warmup = Math.max(2, ...config.indicators.map((item) => Number(item.window || item.lookback || 2) + 2));
+  if (sample.length < warmup) {
+    return { ok: false, error: '样本不足，请扩大回测区间或缩短指标窗口。', sampleSize: sample.length };
+  }
+
+  const indicatorSeries = buildCustomIndicatorSeries(sample, config.indicators);
+  let cash = config.initialCapital;
+  let btc = 0;
+  let inPosition = false;
+  let entryPrice = 0;
+  const trades = [];
+  const curve = [];
+  const costRate = (config.feeBps + config.slippageBps) / 10000;
+
+  sample.forEach((row, index) => {
+    const context = { row, index, sample, indicators: indicatorSeries, inPosition, entryPrice, btc, cash };
+    const entryMatch = !inPosition && evalRuleGroup(config.rules.entry, context);
+    const exitReason = inPosition ? customExitReason(config, context) : '';
+
+    if (entryMatch) {
+      const spend = cash * config.positionSizing;
+      btc = (spend * (1 - costRate)) / row.close;
+      cash -= spend;
+      inPosition = true;
+      entryPrice = row.close;
+      trades.push({ index, date: row.time, side: 'BUY', price: row.close, reason: ruleReason(config.rules.entry) || 'upgoose custom entry' });
+    } else if (inPosition && exitReason) {
+      cash += btc * row.close * (1 - costRate);
+      btc = 0;
+      inPosition = false;
+      entryPrice = 0;
+      trades.push({ index, date: row.time, side: 'SELL', price: row.close, reason: exitReason });
+    }
+
+    const indicatorSnapshot = Object.fromEntries(Object.entries(indicatorSeries).map(([key, values]) => [key, values[index]]));
+    curve.push({ time: row.time, value: round(cash + btc * row.close), price: row.close, close: row.close, ...indicatorSnapshot });
+  });
+
+  const finalValue = curve.at(-1).value;
+  const metrics = {
+    initialCapital: config.initialCapital,
+    finalValue,
+    totalReturn: finalValue / config.initialCapital - 1,
+    buyHoldReturn: sample.at(-1).close / sample[0].close - 1,
+    maxDrawdown: calcMaxDrawdown(curve.map((point) => point.value)),
+    annualizedVolatility: stdev(returnsFromValues(curve.map((point) => point.value))) * Math.sqrt(365),
+    trades: trades.length,
+    sampleSize: sample.length,
+    costBpsRoundTrip: (config.feeBps + config.slippageBps) * 2,
+  };
+
+  return {
+    ok: true,
+    config,
+    metrics,
+    trades,
+    equityCurve: curve,
+    curve,
+    sample: sample.length,
+    final: finalValue,
+    ret: metrics.totalReturn,
+    hold: metrics.buyHoldReturn,
+    dd: metrics.maxDrawdown,
+    playbook: buildCryptoPlaybook(config),
+    assumptions: [
+      'upgoose_custom_v1 使用服务端规则解释器逐日执行 AI 生成的指标与规则。',
+      '策略仅做研究回测，不触发真实交易。',
+      '成交按当日收盘价估算，并扣除手续费与滑点。',
+    ],
+    limitations: [
+      '自定义规则解释器只执行 manifest 声明的字段、指标和操作符。',
+      '暂未接入订单簿深度、资金费率和交易所撮合限制。',
+    ],
+  };
+}
+
+function buildCustomIndicatorSeries(sample, indicators) {
+  const series = {};
+  const fieldValues = (field) => sample.map((row) => Number(row[field]));
+  indicators.forEach((item) => {
+    const kind = item.kind || item.type;
+    const id = item.id || `${kind}_${item.window || item.lookback || 'x'}`;
+    const windowSize = Number(item.window || item.lookback || 14);
+    const source = item.source || (kind === 'volume_sma' ? 'volume' : 'close');
+    if (kind === 'sma' || kind === 'volume_sma') {
+      const values = series[source] || fieldValues(source);
+      series[id] = sample.map((_, index) => sma(values, index, windowSize));
+    } else if (kind === 'rsi') {
+      series[id] = sample.map((_, index) => calcRsi(fieldValues(source), index, windowSize));
+    } else if (kind === 'atr') {
+      series[id] = sample.map((_, index) => calcAtr(sample, index, windowSize));
+    } else if (kind === 'adx') {
+      series[id] = sample.map((_, index) => calcAdx(sample, index, windowSize));
+    } else if (kind === 'slope') {
+      const lookback = Number(item.lookback || item.window || 1);
+      const values = series[item.source_indicator || source] || fieldValues(source);
+      series[id] = sample.map((_, index) => {
+        if (index < lookback || values[index] === null || values[index - lookback] === null) return null;
+        return round((values[index] - values[index - lookback]) / lookback, 6);
+      });
+    }
+  });
+  return series;
+}
+
+function customExitReason(config, context) {
+  const stop = config.risk?.stop_loss;
+  if (stop?.type === 'atr') {
+    const atrValue = valueAt(stop.indicator, context);
+    const multiple = Number(stop.multiple || 1);
+    if (Number.isFinite(atrValue) && context.entryPrice > 0 && context.row.close <= context.entryPrice - atrValue * multiple) {
+      return `ATR stop ${multiple}x`;
+    }
+  }
+  if (stop?.type === 'percent') {
+    const value = Number(stop.value || stop.percent || 0);
+    if (value > 0 && context.entryPrice > 0 && context.row.close / context.entryPrice - 1 <= -value) return 'percent stop';
+  }
+  return evalRuleGroup(config.rules.exit, context) ? (ruleReason(config.rules.exit) || 'upgoose custom exit') : '';
+}
+
+function evalRuleGroup(group, context) {
+  if (!group) return false;
+  if (Array.isArray(group)) return group.every((condition) => evalCondition(condition, context));
+  if (Array.isArray(group.all)) return group.all.every((condition) => evalCondition(condition, context));
+  if (Array.isArray(group.any)) return group.any.some((condition) => evalCondition(condition, context));
+  if (group.left && group.op) return evalCondition(group, context);
+  return false;
+}
+
+function evalCondition(condition, context) {
+  const consecutive = Number(condition.consecutive || 0);
+  if (consecutive > 1) {
+    const single = { ...condition };
+    delete single.consecutive;
+    for (let offset = 0; offset < consecutive; offset += 1) {
+      const index = context.index - offset;
+      if (index < 0 || !evalCondition(single, { ...context, index, row: context.sample[index] })) return false;
+    }
+    return true;
+  }
+  const left = valueAt(condition.left, context);
+  const right = valueAt(condition.right, context);
+  const prevLeft = valueAt(condition.left, { ...context, index: context.index - 1, row: context.sample[context.index - 1] });
+  const prevRight = valueAt(condition.right, { ...context, index: context.index - 1, row: context.sample[context.index - 1] });
+  if (![left, right].every(Number.isFinite)) return false;
+  if (condition.op === 'crosses_above') return Number.isFinite(prevLeft) && Number.isFinite(prevRight) && prevLeft <= prevRight && left > right;
+  if (condition.op === 'crosses_below') return Number.isFinite(prevLeft) && Number.isFinite(prevRight) && prevLeft >= prevRight && left < right;
+  if (condition.op === '>') return left > right;
+  if (condition.op === '>=') return left >= right;
+  if (condition.op === '<') return left < right;
+  if (condition.op === '<=') return left <= right;
+  if (condition.op === '=') return left === right;
+  if (condition.op === '!=') return left !== right;
+  return false;
+}
+
+function valueAt(ref, context) {
+  if (typeof ref === 'number') return ref;
+  if (typeof ref === 'string') {
+    if (ref.trim() !== '' && Number.isFinite(Number(ref))) return Number(ref);
+    if (ref === 'entry_price') return context.entryPrice || null;
+    if (ref === 'unrealized_return') return context.entryPrice > 0 ? context.row.close / context.entryPrice - 1 : null;
+    if (['open', 'high', 'low', 'close', 'volume'].includes(ref)) return Number(context.row?.[ref]);
+    return context.indicators?.[ref]?.[context.index] ?? null;
+  }
+  if (ref && typeof ref === 'object') {
+    const base = valueAt(ref.ref || ref.base || 0, context) || 0;
+    const multiplier = Number(ref.multiplier ?? 1);
+    if (ref.plus_indicator) return base + (valueAt(ref.plus_indicator, context) || 0) * multiplier;
+    if (ref.minus_indicator) return base - (valueAt(ref.minus_indicator, context) || 0) * multiplier;
+    if (ref.value !== undefined) return Number(ref.value);
+  }
+  return null;
+}
+
+function ruleReason(group) {
+  const conditions = Array.isArray(group?.all) ? group.all : Array.isArray(group?.any) ? group.any : Array.isArray(group) ? group : [];
+  return conditions.find((condition) => condition.reason)?.reason || '';
+}
+
+function calcAtr(rows, index, windowSize) {
+  if (index < windowSize || index <= 0) return null;
+  const ranges = [];
+  for (let cursor = index - windowSize + 1; cursor <= index; cursor += 1) {
+    const row = rows[cursor];
+    const prev = rows[cursor - 1];
+    ranges.push(Math.max(row.high - row.low, Math.abs(row.high - prev.close), Math.abs(row.low - prev.close)));
+  }
+  return round(average(ranges));
+}
+
+function calcAdx(rows, index, windowSize) {
+  if (index < windowSize * 2 || index <= 0) return null;
+  const dxValues = [];
+  for (let cursor = index - windowSize + 1; cursor <= index; cursor += 1) {
+    let tr = 0;
+    let plusDm = 0;
+    let minusDm = 0;
+    for (let inner = cursor - windowSize + 1; inner <= cursor; inner += 1) {
+      const row = rows[inner];
+      const prev = rows[inner - 1];
+      const upMove = row.high - prev.high;
+      const downMove = prev.low - row.low;
+      tr += Math.max(row.high - row.low, Math.abs(row.high - prev.close), Math.abs(row.low - prev.close));
+      if (upMove > downMove && upMove > 0) plusDm += upMove;
+      if (downMove > upMove && downMove > 0) minusDm += downMove;
+    }
+    const plusDi = tr ? (plusDm / tr) * 100 : 0;
+    const minusDi = tr ? (minusDm / tr) * 100 : 0;
+    dxValues.push(plusDi + minusDi ? (Math.abs(plusDi - minusDi) / (plusDi + minusDi)) * 100 : 0);
+  }
+  return round(average(dxValues));
+}
+
 function buildCryptoPlaybook(config) {
+  if (config.engine === 'upgoose_custom_v1') {
+    return {
+      id: 'pb_btc_usdt_upgoose_custom_v1',
+      name: 'BTC/USDT upgoose Custom Research Backtest',
+      asset_scope: { asset_class: 'crypto', venue: 'spot', quote_asset: 'USDT', universe: 'postgres_public_market_daily', symbols: ['BTC/USDT'] },
+      signals: (config.indicators || []).map((item) => ({ id: item.id, type: 'market', metric: item.kind || item.type, window: item.window || item.lookback, source: item.source })),
+      rules: config.rules,
+      risk: config.risk,
+      backtest: { enabled: true, start_date: config.startDate, end_date: config.endDate, rebalance: 'daily', benchmark: 'BTC/USDT buy-and-hold', transaction_cost_bps: config.feeBps, slippage_bps: config.slippageBps },
+      ai_digest: { enabled: true, require_citations: true, tone: 'research_assistant' },
+      compliance: { output_mode: 'research_only', disallow_personalized_advice: true, show_backtest_disclaimer: true },
+    };
+  }
   return {
     id: 'pb_btc_usdt_ma_rsi_backtest_v001',
     name: 'BTC/USDT MA + RSI Research Backtest',
@@ -911,12 +1557,15 @@ function normalizeExternalStrategy(strategy, rawText = '', model = '', manifest 
 
 function looksLikeUpgooseOutput(parsed) {
   if (!parsed || typeof parsed !== 'object') return false;
-  const { envelope, strategySpec } = extractUpgooseModelPayload(parsed);
+  const { strategySpec } = extractUpgooseModelPayload(parsed);
+  const envelopeSpec = parsed.envelope && typeof parsed.envelope === 'object'
+    ? parsed.envelope.strategy_spec || parsed.envelope.spec || parsed.envelope.playbook
+    : null;
   return Boolean(
-    parsed.status
-    || parsed.strategy_spec
-    || parsed.envelope
-    || envelope.status
+    parsed.strategy_spec
+    || parsed.spec
+    || parsed.playbook
+    || envelopeSpec
     || strategySpec?.upgoose_version === '0.1'
     || strategySpec?.intent?.task === 'backtest_strategy'
   );
@@ -926,12 +1575,48 @@ function requireGeneratedConfig(config, rawText = '') {
   if (!config || typeof config !== 'object') {
     throw new Error(`大模型没有返回 config，已停止回测，避免套用旧默认策略。${rawText ? ` 原始输出：${rawText.slice(0, 180)}` : ''}`);
   }
+  if (config.engine === 'upgoose_custom_v1' || looksLikeCustomGeneratedConfig(config)) {
+    const customConfig = normalizeCustomGeneratedConfig(config);
+    const missing = [];
+    if (!Array.isArray(customConfig.indicators) || !customConfig.indicators.length) missing.push('indicators');
+    if (!customConfig.rules?.entry || !customConfig.rules?.exit) missing.push('rules.entry/rules.exit');
+    if (missing.length) throw new Error(`upgoose 自定义策略缺少必要字段：${missing.join(', ')}。`);
+    return customConfig;
+  }
   const required = ['fastWindow', 'slowWindow', 'rsiWindow', 'rsiCeiling', 'feeBps', 'slippageBps', 'positionSizing'];
   const missing = required.filter((key) => config[key] === undefined || config[key] === null || config[key] === '');
   if (missing.length) {
     throw new Error(`大模型返回的策略缺少必要参数：${missing.join(', ')}。已停止回测，避免套用旧默认策略。`);
   }
   return config;
+}
+
+function looksLikeCustomGeneratedConfig(config) {
+  if (!config || typeof config !== 'object') return false;
+  const rules = config.rules || {};
+  return Boolean(
+    Array.isArray(config.indicators)
+    && config.indicators.length
+    && (rules.entry || config.entry)
+    && (rules.exit || config.exit)
+  );
+}
+
+function normalizeCustomGeneratedConfig(config) {
+  const rules = config.rules || { entry: config.entry, exit: config.exit };
+  return {
+    ...config,
+    engine: 'upgoose_custom_v1',
+    startDate: config.startDate || config.data_requirements?.start_date,
+    endDate: config.endDate || config.data_requirements?.end_date,
+    initialCapital: Number(config.initialCapital ?? config.portfolio?.initial_capital ?? 10000),
+    feeBps: Number(config.feeBps ?? config.execution_assumptions?.fee_bps ?? 8),
+    slippageBps: Number(config.slippageBps ?? config.execution_assumptions?.slippage_bps ?? 5),
+    positionSizing: Number(config.positionSizing ?? config.portfolio?.position_sizing?.value ?? 1),
+    indicators: config.indicators,
+    rules,
+    risk: config.risk || config.risk_management || {},
+  };
 }
 
 function buildDigest(body) {

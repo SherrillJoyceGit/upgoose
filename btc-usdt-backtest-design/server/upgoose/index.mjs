@@ -22,13 +22,16 @@ export function buildUpgooseDataManifest(candles) {
       rows: candles.length,
     },
     available_fields: ['open', 'high', 'low', 'close', 'volume'],
-    supported_indicators: ['sma', 'rsi'],
+    supported_indicators: ['sma', 'rsi', 'atr', 'adx', 'volume_sma', 'slope'],
     supported_operators: ['>', '>=', '<', '<=', '=', '!=', 'crosses_above', 'crosses_below'],
     execution_capabilities: {
+      engines: ['btc_usdt_ma_rsi_v1', 'upgoose_custom_v1'],
       fill_prices: ['close'],
       supports_fractional_position_sizing: true,
       supports_shorting: false,
       supports_live_trading: false,
+      custom_rule_groups: ['all', 'any'],
+      custom_risk_rules: ['atr_stop', 'percent_stop', 'entry_price_reference'],
     },
     constraints: {
       min_indicator_window: 2,
@@ -46,7 +49,8 @@ export function buildUpgoosePrompt(manifest) {
     '不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
     '输出一个顶层 JSON object：{"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}。不要再额外包一层 envelope。',
     '当 status 为 ok 时，strategy_spec 必须包含 upgoose_version、intent、asset_scope、data_requirements、indicators、rules、portfolio、execution_assumptions、compliance。',
-    'v0.1 当前只支持 BTC/USDT 1d、sma、rsi、close 成交、fraction_of_equity 仓位。',
+    '优先生成 upgoose_custom_v1 可执行格式：indicators 支持 sma、rsi、atr、adx、volume_sma、slope；rules.entry/rules.exit 支持 all/any 条件组，每个条件为 {"left":"指标或字段","op":">|>=|<|<=|=|!=|crosses_above|crosses_below","right":"指标或数字或字段","reason":"可选","consecutive":"可选，连续满足N根K线"}。',
+    '字段可引用 close、open、high、low、volume、entry_price、unrealized_return。ATR 动态止损用 risk.stop_loss={"type":"atr","indicator":"atr_14","multiple":2}；百分比止损用 {"type":"percent","value":0.08}。',
     '如果用户没有指定参数，可使用默认 initial_capital=10000、fee_bps=8、slippage_bps=5、position_sizing=1。',
     'compliance 必须为 {"mode":"research_only","no_personalized_advice":true,"show_backtest_disclaimer":true}.',
     `data_manifest: ${JSON.stringify(manifest)}`,
@@ -107,19 +111,16 @@ export function compileUpgooseToBacktestConfig(strategySpec, manifest) {
   const warnings = [];
 
   if (!isSameAssetScope(strategySpec.asset_scope, manifest.asset_scope)) {
-    errors.push({ code: 'UNSUPPORTED_ASSET', message: 'upgoose v0.1 only supports BTC/USDT spot daily backtests.', path: 'asset_scope' });
+    errors.push({ code: 'UNSUPPORTED_ASSET', message: 'upgoose custom engine currently supports BTC/USDT spot daily backtests.', path: 'asset_scope' });
   }
+
+  const dateErrors = validateDateRange(strategySpec.data_requirements, manifest.available_range);
+  errors.push(...dateErrors);
+  if (errors.length) return { ok: false, errors, warnings };
 
   const indicators = Array.isArray(strategySpec.indicators) ? strategySpec.indicators : [];
-  const smaIndicators = indicators.filter((item) => item.kind === 'sma').sort((a, b) => a.window - b.window);
-  const rsiIndicator = indicators.find((item) => item.kind === 'rsi');
-  if (smaIndicators.length < 2) {
-    errors.push({ code: 'UNSUPPORTED_INDICATOR', message: 'The current engine requires at least two SMA indicators.', path: 'indicators' });
-  }
-  if (!rsiIndicator) {
-    errors.push({ code: 'UNSUPPORTED_INDICATOR', message: 'The current engine requires one RSI indicator.', path: 'indicators' });
-  }
-
+  const smaIndicators = indicators.filter((item) => (item.kind || item.type) === 'sma').sort((a, b) => a.window - b.window);
+  const rsiIndicator = indicators.find((item) => (item.kind || item.type) === 'rsi');
   const fastSma = smaIndicators[0];
   const slowSma = smaIndicators.at(-1);
   const entryConditions = flattenRuleGroup(strategySpec.rules?.entry);
@@ -127,39 +128,54 @@ export function compileUpgooseToBacktestConfig(strategySpec, manifest) {
   const rsiEntry = rsiIndicator ? findNumericCondition(entryConditions, rsiIndicator.id, '<') : null;
   const crossUp = fastSma && slowSma ? findCrossCondition(entryConditions, fastSma.id, 'crosses_above', slowSma.id) : null;
   const crossDown = fastSma && slowSma ? findCrossCondition(exitConditions, fastSma.id, 'crosses_below', slowSma.id) : null;
+  const legacyIndicatorOnly = indicators.every((item) => ['sma', 'rsi'].includes(item.kind || item.type));
+  const legacyEntryOnly = entryConditions.length <= 2 && entryConditions.every((condition) => condition === crossUp || condition === rsiEntry);
+  const legacyExitOnly = exitConditions.length === 0 || (exitConditions.length === 1 && exitConditions[0] === crossDown);
+  const canUseLegacyEngine = legacyIndicatorOnly && legacyEntryOnly && legacyExitOnly && smaIndicators.length >= 2 && rsiIndicator && crossUp && rsiEntry;
 
-  if (!crossUp) {
-    errors.push({ code: 'UNSUPPORTED_RULE', message: 'Entry rule must include fast SMA crossing above slow SMA.', path: 'rules.entry' });
+  if (canUseLegacyEngine) {
+    if (!crossDown) warnings.push('Exit rule does not include SMA cross down; the legacy engine still applies its built-in RSI overheated exit.');
+    return {
+      ok: true,
+      engine: 'btc_usdt_ma_rsi_v1',
+      config: {
+        engine: 'btc_usdt_ma_rsi_v1',
+        symbol: 'BTC/USDT',
+        startDate: strategySpec.data_requirements.start_date,
+        endDate: strategySpec.data_requirements.end_date,
+        initialCapital: Number(strategySpec.portfolio.initial_capital || 10000),
+        fastWindow: fastSma.window,
+        slowWindow: slowSma.window,
+        rsiWindow: rsiIndicator.window,
+        rsiCeiling: Number(rsiEntry.right),
+        feeBps: Number(strategySpec.execution_assumptions.fee_bps ?? 8),
+        slippageBps: Number(strategySpec.execution_assumptions.slippage_bps ?? 5),
+        positionSizing: Number(strategySpec.portfolio.position_sizing?.value ?? 1),
+      },
+      warnings,
+    };
   }
-  if (!rsiEntry) {
-    errors.push({ code: 'UNSUPPORTED_RULE', message: 'Entry rule must include RSI below a numeric ceiling.', path: 'rules.entry' });
-  }
-  if (!crossDown) {
-    warnings.push('Exit rule does not include SMA cross down; the engine still applies its built-in RSI overheated exit.');
-  }
-
-  const dateErrors = validateDateRange(strategySpec.data_requirements, manifest.available_range);
-  errors.push(...dateErrors);
-
-  if (errors.length) return { ok: false, errors, warnings };
 
   return {
     ok: true,
-    engine: 'btc_usdt_ma_rsi_v1',
+    engine: 'upgoose_custom_v1',
     config: {
+      engine: 'upgoose_custom_v1',
       symbol: 'BTC/USDT',
       startDate: strategySpec.data_requirements.start_date,
       endDate: strategySpec.data_requirements.end_date,
-      initialCapital: Number(strategySpec.portfolio.initial_capital || 10000),
-      fastWindow: fastSma.window,
-      slowWindow: slowSma.window,
-      rsiWindow: rsiIndicator.window,
-      rsiCeiling: Number(rsiEntry.right),
-      feeBps: Number(strategySpec.execution_assumptions.fee_bps ?? 8),
-      slippageBps: Number(strategySpec.execution_assumptions.slippage_bps ?? 5),
-      positionSizing: Number(strategySpec.portfolio.position_sizing?.value ?? 1),
+      initialCapital: Number(strategySpec.portfolio?.initial_capital || 10000),
+      feeBps: Number(strategySpec.execution_assumptions?.fee_bps ?? 8),
+      slippageBps: Number(strategySpec.execution_assumptions?.slippage_bps ?? 5),
+      positionSizing: Number(strategySpec.portfolio?.position_sizing?.value ?? 1),
+      indicators,
+      rules: strategySpec.rules || {},
+      risk: strategySpec.risk || strategySpec.risk_management || {},
     },
-    warnings,
+    warnings: [
+      ...warnings,
+      'Compiled with upgoose_custom_v1 rule interpreter. Unsupported live-trading features are ignored; fills remain close-price research fills.',
+    ],
   };
 }
 

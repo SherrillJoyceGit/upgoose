@@ -23,6 +23,7 @@ document.getElementById('rightToggle').addEventListener('click', () => shell.cla
 document.getElementById('themeButton').addEventListener('click', toggleTheme);
 document.getElementById('clearButton').addEventListener('click', clearConversation);
 document.getElementById('newStrategyButton').addEventListener('click', newStrategySession);
+document.getElementById('marketplaceButton').addEventListener('click', openMarketplace);
 document.getElementById('strategyChat').addEventListener('submit', submitStrategyPrompt);
 document.getElementById('useModelApi').addEventListener('click', markModelApiInUse);
 document.getElementById('backtestChart').addEventListener('pointermove', handleChartPointerMove);
@@ -144,6 +145,7 @@ async function submitStrategyPrompt(event) {
       strategy: data.strategy,
       backtest: data.backtest,
       openBacktest: true,
+      runId: data.runId,
     });
     await loadStrategyRecords();
     finishRunner('已生成');
@@ -164,6 +166,7 @@ async function submitStrategyPrompt(event) {
         strategy: data.strategy,
         backtest: data.backtest,
         openBacktest: true,
+        runId: data.runId,
       });
       await loadStrategyRecords();
       finishRunner('已生成');
@@ -202,9 +205,10 @@ function buildBrowserStrategyMessages(prompt) {
     '你的任务是把用户自然语言策略需求转换成 upgoose v0.1 策略规格。',
     '只能使用 data_manifest 中声明的数据、指标、操作符、日期范围和执行能力。',
     '不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
-    '输出 envelope: {"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}.',
+    '输出一个顶层 JSON object：{"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}。不要再额外包一层 envelope。',
     '当 status 为 ok 时，strategy_spec 必须包含 upgoose_version、intent、asset_scope、data_requirements、indicators、rules、portfolio、execution_assumptions、compliance。',
-    'v0.1 当前只支持 BTC/USDT 1d、sma、rsi、close 成交、fraction_of_equity 仓位。',
+    '优先生成 upgoose_custom_v1 可执行格式：indicators 支持 sma、rsi、atr、adx、volume_sma、slope；rules.entry/rules.exit 支持 all/any 条件组，每个条件为 {"left":"指标或字段","op":">|>=|<|<=|=|!=|crosses_above|crosses_below","right":"指标或数字或字段","reason":"可选","consecutive":"可选，连续满足N根K线"}。',
+    '字段可引用 close、open、high、low、volume、entry_price、unrealized_return。ATR 动态止损用 risk.stop_loss={"type":"atr","indicator":"atr_14","multiple":2}；百分比止损用 {"type":"percent","value":0.08}。',
     '如果用户没有指定参数，可使用默认 initial_capital=10000、fee_bps=8、slippage_bps=5、position_sizing=1。',
     'compliance 必须为 {"mode":"research_only","no_personalized_advice":true,"show_backtest_disclaimer":true}.',
     `data_manifest: ${JSON.stringify(manifest)}`,
@@ -362,14 +366,14 @@ function addMessage(role, content, options = {}) {
 
   message.append(label, body);
   if (options.backtest) {
-    message.appendChild(createBacktestMessageCard(options.backtest, options.strategy, options.openBacktest));
+    message.appendChild(createBacktestMessageCard(options.backtest, options.strategy, options.openBacktest, options.runId, options.publishedStrategyId));
   }
 
   messagesBox.appendChild(message);
   messagesBox.scrollTop = messagesBox.scrollHeight;
 }
 
-function createBacktestMessageCard(backtest, strategy, open = false) {
+function createBacktestMessageCard(backtest, strategy, open = false, runId = '', publishedStrategyId = '') {
   const metrics = backtest.metrics || {};
   const details = document.createElement('details');
   details.className = 'message-backtest';
@@ -392,16 +396,37 @@ function createBacktestMessageCard(backtest, strategy, open = false) {
     metricPill('Strategy', strategy?.name || 'generated')
   );
 
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.className = 'secondary message-chart-button';
-  button.textContent = 'View Chart';
-  button.addEventListener('click', (event) => {
+  const actions = document.createElement('div');
+  actions.className = 'message-action-row';
+
+  const chartButton = document.createElement('button');
+  chartButton.type = 'button';
+  chartButton.className = 'secondary message-chart-button';
+  chartButton.textContent = 'View Chart';
+  chartButton.addEventListener('click', (event) => {
     event.preventDefault();
     showBacktestInChart(backtest);
   });
+  actions.appendChild(chartButton);
 
-  body.append(grid, button);
+  if (publishedStrategyId) {
+    const badge = document.createElement('span');
+    badge.className = 'publish-badge good';
+    badge.textContent = '已发布';
+    actions.appendChild(badge);
+  } else if (runId && backtest.ok) {
+    const publishButton = document.createElement('button');
+    publishButton.type = 'button';
+    publishButton.className = 'secondary message-chart-button';
+    publishButton.textContent = '发布到策略广场';
+    publishButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      publishBacktestRun(runId, publishButton);
+    });
+    actions.appendChild(publishButton);
+  }
+
+  body.append(grid, actions);
   details.append(summary, body);
   return details;
 }
@@ -699,6 +724,8 @@ function renderSessionDetail(data) {
         strategy: payload.strategy,
         backtest: payload.backtest,
         openBacktest: false,
+        runId: payload.runId,
+        publishedStrategyId: payload.publishedStrategyId,
       });
     });
   }
@@ -729,6 +756,205 @@ async function deleteStrategySession(event, sessionId) {
   }
   if (state.sessionId === sessionId) newStrategySession();
   await loadStrategyRecords();
+}
+
+async function publishBacktestRun(runId, button) {
+  if (!runId) return;
+  if (!confirm('发布后其他用户可在策略广场看到策略说明、参数和回测结果。确认发布？')) return;
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '发布中...';
+  try {
+    const response = await fetch(`/api/strategy-runs/${encodeURIComponent(runId)}/publish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        title: state.strategy?.name || document.getElementById('strategyName').textContent,
+        description: state.strategy?.summary || '',
+      }),
+    });
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || '发布失败');
+    button.textContent = '已发布';
+    button.classList.add('published');
+    addMessage('system', `已发布到策略广场：${data.strategy.title}`);
+    await openMarketplace({ quiet: true });
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = original;
+    addMessage('system', error.message || String(error));
+  }
+}
+
+async function openMarketplace(options = {}) {
+  setStatus('loading marketplace', false);
+  try {
+    const response = await fetch('/api/marketplace/strategies');
+    const data = await readApiJson(response, '策略广场读取失败');
+    if (!data.ok) throw new Error(data.error || '策略广场读取失败');
+    state.marketplace = data.strategies || [];
+    renderMarketplace(state.marketplace, options);
+    setStatus('marketplace', true);
+  } catch (error) {
+    addMessage('system', error.message || String(error));
+    setStatus('error', false);
+  }
+}
+
+function renderMarketplace(items, options = {}) {
+  messagesBox.innerHTML = '';
+  if (!options.quiet) resetResultPanels();
+  addMessage('assistant', '策略广场展示所有已发布策略。每个公共策略都会随最新数据统一重算，点开看到的是缓存好的最新结果和图。');
+  if (!items.length) {
+    addMessage('system', '策略广场暂无公开策略。先完成一次回测，然后点击“发布到策略广场”。');
+    return;
+  }
+  items.forEach((item) => messagesBox.appendChild(createMarketplaceCard(item)));
+  messagesBox.scrollTop = 0;
+}
+
+function createMarketplaceCard(item) {
+  const metrics = item.metrics || {};
+  const card = document.createElement('div');
+  card.className = 'marketplace-card message assistant';
+  const ownerText = item.is_owner ? '自己的策略' : '公开策略';
+  const subscribedText = item.is_subscribed ? '已订阅' : '未订阅';
+  const resultTime = item.cache?.market_as_of || item.published_at || item.updated_at || '-';
+  const cacheState = item.cache?.error ? '缓存失败' : item.cache?.calculated_at ? '缓存已更新' : '等待缓存';
+  card.innerHTML = `<b>strategy marketplace</b>
+    <div class="marketplace-card-body">
+      <strong>${escapeHtml(item.title || 'Untitled Strategy')}</strong>
+      <p>${escapeHtml(item.description || '暂无描述。')}</p>
+      <div class="message-backtest-grid">
+        ${metricPillHtml('Cached Return', pct(metrics.totalReturn))}
+        ${metricPillHtml('Max DD', pct(metrics.maxDrawdown))}
+        ${metricPillHtml('Trades', String(metrics.trades ?? 0))}
+      </div>
+      <small>${escapeHtml(ownerText)} / ${escapeHtml(subscribedText)} / ${escapeHtml(cacheState)} / ${escapeHtml(item.symbol || 'BTC/USDT')} / ${escapeHtml(resultTime)}</small>
+    </div>`;
+  const actions = document.createElement('div');
+  actions.className = 'message-action-row';
+  const openButton = document.createElement('button');
+  openButton.type = 'button';
+  openButton.className = 'secondary message-chart-button';
+  openButton.textContent = '查看缓存结果';
+  openButton.addEventListener('click', () => openMarketplaceStrategy(item.strategy_id));
+  actions.appendChild(openButton);
+
+  const subscribeButton = document.createElement('button');
+  subscribeButton.type = 'button';
+  subscribeButton.className = 'secondary message-chart-button';
+  subscribeButton.textContent = item.is_subscribed ? '取消订阅' : 'Subscribe';
+  subscribeButton.addEventListener('click', () => toggleStrategySubscription(item.strategy_id, item.is_subscribed, subscribeButton));
+  actions.appendChild(subscribeButton);
+
+  if (item.is_subscribed) {
+    const badge = document.createElement('span');
+    badge.className = 'publish-badge good';
+    badge.textContent = '自动更新中';
+    actions.appendChild(badge);
+  }
+  card.appendChild(actions);
+  return card;
+}
+
+async function openMarketplaceStrategy(strategyId) {
+  setStatus('loading strategy', false);
+  try {
+    const response = await fetch(`/api/marketplace/strategies/${encodeURIComponent(strategyId)}`);
+    const data = await readApiJson(response, '策略详情读取失败');
+    if (!data.ok) throw new Error(data.error || '策略详情读取失败');
+    const item = data.strategy;
+    const displayBacktest = item.backtest;
+    const displayMetrics = item.metrics || {};
+    state.strategy = item.strategy;
+    state.backtest = displayBacktest;
+    state.upgooseReport = item.upgoose_report || item.strategy?.upgooseReport || null;
+    renderStrategy(item.strategy || { name: item.title, summary: item.description });
+    renderBacktest(displayBacktest, { openChart: true });
+    renderUpgooseReport(state.upgooseReport);
+    messagesBox.innerHTML = '';
+    addMessage('assistant', [
+      `策略广场：${item.title}`,
+      item.description || '',
+      `缓存最新结果：收益 ${pct(displayMetrics.totalReturn)}，最大回撤 ${pct(displayMetrics.maxDrawdown)}，交易 ${displayMetrics.trades ?? 0} 次。`,
+      item.cache?.market_as_of ? `数据已更新到：${item.cache.market_as_of}` : '',
+      item.cache?.calculated_at ? `缓存时间：${item.cache.calculated_at}` : '',
+      item.cache?.error ? `缓存错误：${item.cache.error}` : '',
+      '结果仅用于历史研究，不构成交易建议。',
+    ].filter(Boolean).join('\n'), {
+      strategy: item.strategy,
+      backtest: displayBacktest,
+      openBacktest: true,
+      publishedStrategyId: item.strategy_id,
+    });
+
+    const actions = document.createElement('div');
+    actions.className = 'message-action-row';
+    const subscribeButton = document.createElement('button');
+    subscribeButton.type = 'button';
+    subscribeButton.className = 'secondary message-chart-button';
+    subscribeButton.textContent = item.is_subscribed ? '取消订阅' : 'Subscribe';
+    subscribeButton.addEventListener('click', () => toggleStrategySubscription(item.strategy_id, item.is_subscribed, subscribeButton));
+    const refreshButton = document.createElement('button');
+    refreshButton.type = 'button';
+    refreshButton.className = 'secondary message-chart-button';
+    refreshButton.textContent = '刷新公共缓存';
+    refreshButton.addEventListener('click', () => refreshSubscriptions(refreshButton, item.strategy_id));
+    actions.append(subscribeButton, refreshButton);
+    messagesBox.lastElementChild?.appendChild(actions);
+    setStatus('strategy detail', true);
+  } catch (error) {
+    addMessage('system', error.message || String(error));
+    setStatus('error', false);
+  }
+}
+
+async function toggleStrategySubscription(strategyId, isSubscribed, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = isSubscribed ? '取消中...' : '订阅中...';
+  try {
+    const response = await fetch(`/api/marketplace/strategies/${encodeURIComponent(strategyId)}/subscribe`, { method: isSubscribed ? 'DELETE' : 'POST' });
+    const data = await readApiJson(response, '订阅操作失败');
+    if (!data.ok) throw new Error(data.error || '订阅操作失败');
+    await openMarketplace({ quiet: false });
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = original;
+    addMessage('system', error.message || String(error));
+  }
+}
+
+async function refreshSubscriptions(button, strategyId = '') {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '刷新中...';
+  try {
+    const response = await fetch('/api/subscriptions/refresh', { method: 'POST' });
+    const data = await readApiJson(response, '刷新失败');
+    if (!data.ok) throw new Error(data.error || '刷新失败');
+    if (strategyId) await openMarketplaceStrategy(strategyId);
+    else await openMarketplace({ quiet: false });
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = original;
+    addMessage('system', error.message || String(error));
+  }
+}
+
+async function readApiJson(response, fallbackMessage) {
+  const text = await response.text();
+  try {
+    return JSON.parse(text || '{}');
+  } catch {
+    const detail = text ? `：${text.slice(0, 120)}` : '';
+    throw new Error(`${fallbackMessage}${detail}`);
+  }
+}
+
+function metricPillHtml(label, value) {
+  return `<span><small>${escapeHtml(label)}</small><strong>${escapeHtml(value)}</strong></span>`;
 }
 
 function startRunner(label) {

@@ -109,6 +109,8 @@ pre { white-space:pre-wrap; word-break:break-word; background:var(--card); color
 .shell.right-closed .env-card { display:none; }
 .env-card { background:var(--panel); border:0; padding:0; }
 .env-row { display:flex; justify-content:space-between; gap:12px; padding:10px 14px; color:var(--ink); border-bottom:1px solid var(--line); }
+.env-row span { min-width:0; }
+.env-row .env-muted { text-align:right; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .nav-toggle, .right-toggle, .theme-toggle { width:100%; border-width:0 0 1px; }
 .right-toggle { writing-mode:vertical-rl; min-height:70px; padding:10px 6px; }
 .button-row { display:grid; grid-template-columns:1fr 1fr; border-bottom:1px solid var(--line); }

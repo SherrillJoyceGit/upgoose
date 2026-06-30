@@ -6,6 +6,14 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
+import {
+  buildUpgooseBacktestReport,
+  buildUpgooseDataManifest,
+  buildUpgoosePrompt,
+  compileUpgooseToBacktestConfig,
+  normalizeUpgooseModelOutput,
+  validateUpgooseStrategySpec,
+} from './upgoose/index.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,6 +59,22 @@ const server = createServer(async (req, res) => {
       return sendJson(res, runBacktest(candles, normalizeBacktestRequest(body, candles)));
     }
 
+    if (url.pathname === '/api/upgoose/manifest' && req.method === 'GET') {
+      const candles = await loadBtcUsdtDaily();
+      return sendJson(res, { ok: true, manifest: buildUpgooseDataManifest(candles) });
+    }
+
+    if (url.pathname === '/api/upgoose/validate' && req.method === 'POST') {
+      const body = await readJson(req);
+      const candles = await loadBtcUsdtDaily();
+      const manifest = buildUpgooseDataManifest(candles);
+      const strategySpec = body.strategy_spec || body.spec || body;
+      const validation = validateUpgooseStrategySpec(strategySpec);
+      if (!validation.ok) return sendJson(res, { ok: false, manifest, validation, executionPlan: null }, 400);
+      const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
+      return sendJson(res, { ok: executionPlan.ok, manifest, validation, executionPlan }, executionPlan.ok ? 200 : 400);
+    }
+
     if (url.pathname === '/api/ai/config' && req.method === 'GET') {
       const { apiKey, ...safeConfig } = modelConfig;
       return sendJson(res, safeConfig);
@@ -87,12 +111,16 @@ const server = createServer(async (req, res) => {
       await saveSessionMessage(session.sessionId, 'user', body.prompt || '');
       try {
         const candles = await loadBtcUsdtDaily();
-        const generated = await generateStrategyFromPrompt(body.prompt || '', candles);
+        const manifest = buildUpgooseDataManifest(candles);
+        const generated = await generateStrategyFromPrompt(body.prompt || '', candles, manifest);
         const config = normalizeBacktestRequest(requireGeneratedConfig(generated.config, generated.raw), candles);
         const backtest = runBacktest(candles, config);
-        await saveStrategyRun(session.sessionId, body.prompt || '', generated, backtest);
-        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest });
-        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest });
+        const report = generated.upgoose
+          ? buildUpgooseBacktestReport(manifest, generated.upgoose.strategySpec, generated.upgoose.executionPlan, backtest)
+          : null;
+        await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest, upgoose: report });
       } catch (error) {
         if (!body.allowFallback) {
           await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error) });
@@ -106,12 +134,16 @@ const server = createServer(async (req, res) => {
       const session = await ensureStrategySession(body.sessionId, body.prompt || '');
       try {
         const candles = await loadBtcUsdtDaily();
-        const generated = normalizeExternalStrategy(body.strategy, body.raw || '', body.model || modelConfig.model);
+        const manifest = buildUpgooseDataManifest(candles);
+        const generated = normalizeExternalStrategy(body.strategy, body.raw || '', body.model || modelConfig.model, manifest);
         const config = normalizeBacktestRequest(requireGeneratedConfig(generated.config, generated.raw), candles);
         const backtest = runBacktest(candles, config);
-        await saveStrategyRun(session.sessionId, body.prompt || '', generated, backtest);
-        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, source: 'browser_direct' });
-        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest });
+        const report = generated.upgoose
+          ? buildUpgooseBacktestReport(manifest, generated.upgoose.strategySpec, generated.upgoose.executionPlan, backtest)
+          : null;
+        await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report, source: 'browser_direct' });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest, upgoose: report });
       } catch (error) {
         await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error), source: 'browser_direct' });
         throw error;
@@ -545,39 +577,38 @@ function buildCryptoPlaybook(config) {
   };
 }
 
-async function generateStrategyFromPrompt(prompt, candles) {
+async function generateStrategyFromPrompt(prompt, candles, manifest = buildUpgooseDataManifest(candles)) {
   if (!prompt.trim()) throw new Error('请输入想要生成的策略。');
   if (!modelConfig.connected || !modelConfig.apiBaseUrl || !modelConfig.apiKey) {
     throw new Error('请先在右侧配置并测试自定义大模型 API 地址与 Key。');
   }
 
-  const first = candles[0];
-  const last = candles.at(-1);
-  const system = [
-    '你是量化策略研究助手。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
-    '根据用户中文需求，为 BTC/USDT 日线数据生成可回测策略参数，不要忽略用户需求。',
-    '当前后端支持 MA crossover + RSI filter 参数；如果用户给了周期、阈值、仓位、成本，必须映射到 config。',
-    'JSON schema: {"name": string, "summary": string, "rationale": string[], "config": {"startDate": string, "endDate": string, "initialCapital": number, "fastWindow": number, "slowWindow": number, "rsiWindow": number, "rsiCeiling": number, "feeBps": number, "slippageBps": number, "positionSizing": number}}。',
-    'config 必须包含 fastWindow、slowWindow、rsiWindow、rsiCeiling、feeBps、slippageBps、positionSizing；缺一不可。',
-    `可用数据范围：${first.time} 到 ${last.time}，startDate/endDate 必须在范围内。`,
-  ].join('\n');
-
   const data = await callChatCompletions(modelConfig, [
-    { role: 'system', content: system },
+    { role: 'system', content: buildUpgoosePrompt(manifest) },
     { role: 'user', content: prompt },
-  ], { json: true, maxTokens: 1000, timeoutMs: 120000 });
+  ], { json: true, maxTokens: 1600, timeoutMs: 120000 });
 
   const text = extractModelText(data);
   const parsed = parseStrategyJson(text);
-  const config = requireGeneratedConfig(parsed.config || parsed, text);
+  const { envelope, strategySpec } = normalizeUpgooseModelOutput(parsed, text);
+  const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
+  if (!executionPlan.ok) {
+    throw new Error(`upgoose 策略无法编译为当前回测引擎：${executionPlan.errors.map((item) => item.message).join('；')}`);
+  }
   return {
-    name: parsed.name || 'AI Generated BTC/USDT Strategy',
-    summary: parsed.summary || '模型已生成可执行策略参数。',
-    rationale: Array.isArray(parsed.rationale) ? parsed.rationale : [],
-    config,
+    name: strategySpec.name || 'AI Generated BTC/USDT Strategy',
+    summary: '模型已生成 upgoose v0.1 策略规格，并编译为当前回测参数。',
+    rationale: envelope.assumptions,
+    config: executionPlan.config,
     raw: text,
     model: modelConfig.model,
     apiBaseUrl: modelConfig.apiBaseUrl,
+    upgoose: {
+      manifest,
+      envelope,
+      strategySpec,
+      executionPlan,
+    },
   };
 }
 
@@ -839,9 +870,32 @@ function parseStrategyJson(text) {
   }
 }
 
-function normalizeExternalStrategy(strategy, rawText = '', model = '') {
+function normalizeExternalStrategy(strategy, rawText = '', model = '', manifest = null) {
   const parsed = strategy && typeof strategy === 'object' ? strategy : parseStrategyJson(rawText);
   const raw = rawText || JSON.stringify(parsed);
+  if (manifest && looksLikeUpgooseOutput(parsed)) {
+    const { envelope, strategySpec } = normalizeUpgooseModelOutput(parsed, raw);
+    const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
+    if (!executionPlan.ok) {
+      throw new Error(`upgoose 策略无法编译为当前回测引擎：${executionPlan.errors.map((item) => item.message).join('；')}`);
+    }
+    return {
+      name: strategySpec.name || 'Browser Generated BTC/USDT Strategy',
+      summary: '浏览器直连模型已生成 upgoose v0.1 策略规格，并编译为当前回测参数。',
+      rationale: envelope.assumptions,
+      config: executionPlan.config,
+      raw,
+      model,
+      source: 'browser_direct',
+      upgoose: {
+        manifest,
+        envelope,
+        strategySpec,
+        executionPlan,
+      },
+    };
+  }
+
   const config = requireGeneratedConfig(parsed.config || parsed, raw);
   return {
     name: parsed.name || 'Browser Generated BTC/USDT Strategy',
@@ -852,6 +906,12 @@ function normalizeExternalStrategy(strategy, rawText = '', model = '') {
     model,
     source: 'browser_direct',
   };
+}
+
+function looksLikeUpgooseOutput(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  const spec = parsed.strategy_spec || parsed.spec || parsed.playbook || parsed;
+  return parsed.status || parsed.strategy_spec || spec.upgoose_version === '0.1' || spec.intent?.task === 'backtest_strategy';
 }
 
 function requireGeneratedConfig(config, rawText = '') {

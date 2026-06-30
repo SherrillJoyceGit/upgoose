@@ -75,6 +75,11 @@
           </form>
           <div class="env-row"><span>状态</span><span class="env-muted" id="modelStatus">未连接</span></div>
           <div class="env-row"><span>数据</span><span class="env-muted" id="sourceStatus">market_data_imports</span></div>
+          <div class="env-row"><span>Upgoose</span><span class="env-muted" id="upgooseStatus">loading</span></div>
+          <details>
+            <summary>Upgoose Manifest</summary>
+            <pre id="upgooseManifestPreview">等待数据能力说明。</pre>
+          </details>
           <details open>
             <summary>Generated Strategy</summary>
             <pre id="strategyPreview">等待聊天生成策略。</pre>
@@ -89,6 +94,10 @@
           <details open>
             <summary>Backtest Result</summary>
             <pre id="backtestPreview">等待策略生成后自动回测。</pre>
+          </details>
+          <details>
+            <summary>Upgoose Report</summary>
+            <pre id="upgooseReportPreview">等待策略生成后输出。</pre>
           </details>
           <details>
             <summary>Playbook JSON</summary>

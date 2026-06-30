@@ -8,7 +8,7 @@ const modelForm = document.getElementById('modelForm');
 const strategyRecords = document.getElementById('strategyRecords');
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
-let state = { market: null, strategy: null, backtest: null, sessionId: loadSessionId() };
+let state = { market: null, strategy: null, backtest: null, upgooseManifest: null, upgooseReport: null, sessionId: loadSessionId() };
 let pendingSince = 0;
 let runnerTimer = 0;
 
@@ -26,6 +26,7 @@ modelForm.addEventListener('submit', saveModelConfig);
 async function init() {
   setStatus('loading market', false);
   await loadMarket();
+  await loadUpgooseManifest();
   await loadModelConfig();
   await loadStrategyRecords();
   const savedSession = (state.sessions || []).find((item) => item.session_id === state.sessionId);
@@ -47,6 +48,23 @@ async function loadMarket() {
     ? `import ${data.source.import.importId} / ${data.source.import.source}`
     : data.source?.table || 'market_data_imports';
   document.getElementById('sourceStatus').textContent = source;
+}
+
+async function loadUpgooseManifest() {
+  const status = document.getElementById('upgooseStatus');
+  try {
+    const response = await fetch('/api/upgoose/manifest');
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || '无法读取 upgoose manifest');
+    state.upgooseManifest = data.manifest;
+    status.textContent = `${data.manifest.upgoose_version} / ${data.manifest.available_range.rows} rows`;
+    status.className = 'env-muted good';
+    renderUpgooseManifest(data.manifest);
+  } catch (error) {
+    status.textContent = 'unavailable';
+    status.className = 'env-muted bad';
+    document.getElementById('upgooseManifestPreview').textContent = error.message || String(error);
+  }
 }
 
 async function loadModelConfig() {
@@ -111,8 +129,10 @@ async function submitStrategyPrompt(event) {
     localStorage.setItem('strategySessionId', state.sessionId);
     state.strategy = data.strategy;
     state.backtest = data.backtest;
+    state.upgooseReport = data.upgoose || null;
     renderStrategy(data.strategy);
     renderBacktest(data.backtest);
+    renderUpgooseReport(state.upgooseReport);
     addMessage('assistant', strategyMessage(data.strategy, data.backtest));
     await loadStrategyRecords();
     finishRunner('已生成');
@@ -125,8 +145,10 @@ async function submitStrategyPrompt(event) {
       localStorage.setItem('strategySessionId', state.sessionId);
       state.strategy = data.strategy;
       state.backtest = data.backtest;
+      state.upgooseReport = data.upgoose || null;
       renderStrategy(data.strategy);
       renderBacktest(data.backtest);
+      renderUpgooseReport(state.upgooseReport);
       addMessage('assistant', strategyMessage(data.strategy, data.backtest));
       await loadStrategyRecords();
       finishRunner('已生成');
@@ -159,15 +181,19 @@ async function generateStrategyViaBrowser(prompt, backendError) {
 }
 
 function buildBrowserStrategyMessages(prompt) {
-  const range = state.market?.range || {};
+  const manifest = state.upgooseManifest || {};
   const system = [
-    '你是量化策略研究助手。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
-    '根据用户中文需求，为 BTC/USDT 日线数据生成可回测策略参数，不要忽略用户需求。',
-    '当前后端支持 MA crossover + RSI filter 参数；如果用户给了周期、阈值、仓位、成本，必须映射到 config。',
-    'JSON schema: {"name": string, "summary": string, "rationale": string[], "config": {"startDate": string, "endDate": string, "initialCapital": number, "fastWindow": number, "slowWindow": number, "rsiWindow": number, "rsiCeiling": number, "feeBps": number, "slippageBps": number, "positionSizing": number}}。',
-    'config 必须包含 fastWindow、slowWindow、rsiWindow、rsiCeiling、feeBps、slippageBps、positionSizing；缺一不可。',
-    range.start && range.end ? `可用数据范围：${range.start} 到 ${range.end}，startDate/endDate 必须在范围内。` : '',
-  ].filter(Boolean).join('\n');
+    '你是 upgoose 策略编译助手。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
+    '你的任务是把用户自然语言策略需求转换成 upgoose v0.1 策略规格。',
+    '只能使用 data_manifest 中声明的数据、指标、操作符、日期范围和执行能力。',
+    '不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
+    '输出 envelope: {"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}.',
+    '当 status 为 ok 时，strategy_spec 必须包含 upgoose_version、intent、asset_scope、data_requirements、indicators、rules、portfolio、execution_assumptions、compliance。',
+    'v0.1 当前只支持 BTC/USDT 1d、sma、rsi、close 成交、fraction_of_equity 仓位。',
+    '如果用户没有指定参数，可使用默认 initial_capital=10000、fee_bps=8、slippage_bps=5、position_sizing=1。',
+    'compliance 必须为 {"mode":"research_only","no_personalized_advice":true,"show_backtest_disclaimer":true}.',
+    `data_manifest: ${JSON.stringify(manifest)}`,
+  ].join('\n');
   return [
     { role: 'system', content: system },
     { role: 'user', content: prompt },
@@ -263,6 +289,11 @@ function renderStrategy(strategy) {
     rationale: strategy.rationale,
     config: strategy.config,
     model: strategy.model,
+    upgoose: strategy.upgoose ? {
+      status: strategy.upgoose.envelope?.status,
+      strategy_spec: strategy.upgoose.strategySpec,
+      execution_plan: strategy.upgoose.executionPlan,
+    } : undefined,
   }, null, 2);
 }
 
@@ -279,6 +310,25 @@ function renderBacktest(backtest) {
   }, null, 2);
   document.getElementById('playbookPreview').textContent = JSON.stringify(backtest.playbook || {}, null, 2);
   renderBacktestChart(backtest);
+}
+
+function renderUpgooseManifest(manifest) {
+  document.getElementById('upgooseManifestPreview').textContent = JSON.stringify({
+    upgoose_version: manifest.upgoose_version,
+    asset_scope: manifest.asset_scope,
+    available_range: manifest.available_range,
+    available_fields: manifest.available_fields,
+    supported_indicators: manifest.supported_indicators,
+    supported_operators: manifest.supported_operators,
+    execution_capabilities: manifest.execution_capabilities,
+    constraints: manifest.constraints,
+  }, null, 2);
+}
+
+function renderUpgooseReport(report) {
+  document.getElementById('upgooseReportPreview').textContent = report
+    ? JSON.stringify(report, null, 2)
+    : '等待策略生成后输出。';
 }
 
 function addMessage(role, content) {
@@ -402,8 +452,10 @@ function resetCurrentView(message) {
 function resetResultPanels() {
   state.strategy = null;
   state.backtest = null;
+  state.upgooseReport = null;
   document.getElementById('strategyPreview').textContent = '等待聊天生成策略。';
   document.getElementById('backtestPreview').textContent = '等待策略生成后自动回测。';
+  document.getElementById('upgooseReportPreview').textContent = '等待策略生成后输出。';
   document.getElementById('playbookPreview').textContent = '{}';
   document.getElementById('strategyName').textContent = 'waiting';
   document.getElementById('strategyReturn').textContent = '-';
@@ -470,8 +522,10 @@ function renderSessionDetail(data) {
   if (run?.strategy && run?.backtest) {
     state.strategy = run.strategy;
     state.backtest = run.backtest;
+    state.upgooseReport = run.strategy.upgooseReport || run.strategy.upgoose?.report || null;
     renderStrategy(run.strategy);
     renderBacktest(run.backtest);
+    renderUpgooseReport(state.upgooseReport);
     return;
   }
 

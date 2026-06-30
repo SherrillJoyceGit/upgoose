@@ -44,7 +44,7 @@ export function buildUpgoosePrompt(manifest) {
     '你的任务是把用户自然语言策略需求转换成 upgoose v0.1 策略规格。',
     '只能使用 data_manifest 中声明的数据、指标、操作符、日期范围和执行能力。',
     '不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
-    '输出 envelope: {"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}.',
+    '输出一个顶层 JSON object：{"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}。不要再额外包一层 envelope。',
     '当 status 为 ok 时，strategy_spec 必须包含 upgoose_version、intent、asset_scope、data_requirements、indicators、rules、portfolio、execution_assumptions、compliance。',
     'v0.1 当前只支持 BTC/USDT 1d、sma、rsi、close 成交、fraction_of_equity 仓位。',
     '如果用户没有指定参数，可使用默认 initial_capital=10000、fee_bps=8、slippage_bps=5、position_sizing=1。',
@@ -53,23 +53,39 @@ export function buildUpgoosePrompt(manifest) {
   ].join('\n');
 }
 
+export function extractUpgooseModelPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object') {
+    return { envelope: {}, status: 'ok', strategySpec: null };
+  }
+  const nestedEnvelope = parsed.envelope && typeof parsed.envelope === 'object' ? parsed.envelope : null;
+  const envelope = nestedEnvelope || parsed;
+  const status = envelope.status || parsed.status || 'ok';
+  const strategySpec = parsed.strategy_spec
+    || parsed.spec
+    || parsed.playbook
+    || nestedEnvelope?.strategy_spec
+    || nestedEnvelope?.spec
+    || nestedEnvelope?.playbook
+    || (looksLikeStrategySpec(envelope) ? envelope : parsed);
+  return { envelope, status, strategySpec };
+}
+
 export function normalizeUpgooseModelOutput(parsed, rawText = '') {
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('大模型没有返回 upgoose JSON object。');
   }
-  const status = parsed.status || 'ok';
+  const { envelope, status, strategySpec } = extractUpgooseModelPayload(parsed);
   if (status === 'needs_clarification') {
-    const questions = Array.isArray(parsed.questions) ? parsed.questions.join('；') : '';
+    const questions = Array.isArray(envelope.questions) ? envelope.questions.join('；') : '';
     throw new Error(`upgoose 需要补充信息：${questions || '请补充策略意图。'}`);
   }
   if (status === 'unsupported') {
-    const reasons = Array.isArray(parsed.unsupported_reasons) ? parsed.unsupported_reasons.join('；') : '';
+    const reasons = Array.isArray(envelope.unsupported_reasons) ? envelope.unsupported_reasons.join('；') : '';
     throw new Error(`upgoose 暂不支持该策略：${reasons || rawText.slice(0, 180)}`);
   }
   if (status !== 'ok') {
     throw new Error(`upgoose 返回了未知状态：${status}`);
   }
-  const strategySpec = parsed.strategy_spec || parsed.playbook || parsed.spec || parsed;
   const validation = validateUpgooseStrategySpec(strategySpec);
   if (!validation.ok) {
     throw new Error(`upgoose 策略规格校验失败：${validation.errors.map((item) => item.message).join('；')}`);
@@ -77,10 +93,10 @@ export function normalizeUpgooseModelOutput(parsed, rawText = '') {
   return {
     envelope: {
       status,
-      questions: Array.isArray(parsed.questions) ? parsed.questions : [],
-      unsupported_reasons: Array.isArray(parsed.unsupported_reasons) ? parsed.unsupported_reasons : [],
-      assumptions: Array.isArray(parsed.assumptions) ? parsed.assumptions : [],
-      warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
+      questions: Array.isArray(envelope.questions) ? envelope.questions : [],
+      unsupported_reasons: Array.isArray(envelope.unsupported_reasons) ? envelope.unsupported_reasons : [],
+      assumptions: Array.isArray(envelope.assumptions) ? envelope.assumptions : [],
+      warnings: Array.isArray(envelope.warnings) ? envelope.warnings : [],
     },
     strategySpec,
   };
@@ -200,6 +216,16 @@ export function validateUpgooseStrategySpec(spec) {
 
 function requireField(errors, condition, message, path) {
   if (!condition) errors.push({ code: 'MISSING_REQUIRED_FIELD', message, path });
+}
+
+function looksLikeStrategySpec(value) {
+  return Boolean(value && typeof value === 'object' && (
+    value.upgoose_version === '0.1'
+    || value.intent?.task === 'backtest_strategy'
+    || value.asset_scope
+    || value.indicators
+    || value.rules
+  ));
 }
 
 function isSameAssetScope(left, right) {

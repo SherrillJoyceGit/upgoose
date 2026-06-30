@@ -11,6 +11,7 @@ import {
   buildUpgooseDataManifest,
   buildUpgoosePrompt,
   compileUpgooseToBacktestConfig,
+  extractUpgooseModelPayload,
   normalizeUpgooseModelOutput,
   validateUpgooseStrategySpec,
 } from './upgoose/index.mjs';
@@ -68,7 +69,7 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req);
       const candles = await loadBtcUsdtDaily();
       const manifest = buildUpgooseDataManifest(candles);
-      const strategySpec = body.strategy_spec || body.spec || body;
+      const { strategySpec } = extractUpgooseModelPayload(body);
       const validation = validateUpgooseStrategySpec(strategySpec);
       if (!validation.ok) return sendJson(res, { ok: false, manifest, validation, executionPlan: null }, 400);
       const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
@@ -910,8 +911,15 @@ function normalizeExternalStrategy(strategy, rawText = '', model = '', manifest 
 
 function looksLikeUpgooseOutput(parsed) {
   if (!parsed || typeof parsed !== 'object') return false;
-  const spec = parsed.strategy_spec || parsed.spec || parsed.playbook || parsed;
-  return parsed.status || parsed.strategy_spec || spec.upgoose_version === '0.1' || spec.intent?.task === 'backtest_strategy';
+  const { envelope, strategySpec } = extractUpgooseModelPayload(parsed);
+  return Boolean(
+    parsed.status
+    || parsed.strategy_spec
+    || parsed.envelope
+    || envelope.status
+    || strategySpec?.upgoose_version === '0.1'
+    || strategySpec?.intent?.task === 'backtest_strategy'
+  );
 }
 
 function requireGeneratedConfig(config, rawText = '') {

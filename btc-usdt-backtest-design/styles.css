@@ -79,6 +79,19 @@ pre { white-space:pre-wrap; word-break:break-word; background:var(--card); color
 .chat { width:100%; margin:0; border-right:2px solid var(--line); }
 .messages { display:grid; gap:12px; overflow:auto; scrollbar-width:none; align-content:start; flex:1; min-height:0; padding:18px; }
 .messages::-webkit-scrollbar { display:none; }
+.chat-chart-panel { border:0; border-top:2px solid var(--line); background:var(--card); min-height:0; padding:0; }
+.chat-chart-panel[open] { min-height:246px; }
+.chat-chart-panel summary.chart-toolbar { list-style:none; cursor:pointer; }
+.chat-chart-panel summary.chart-toolbar::-webkit-details-marker { display:none; }
+.chart-toolbar { display:flex; justify-content:space-between; gap:12px; align-items:center; min-height:36px; padding:8px 12px; border-bottom:1px solid var(--line); color:var(--muted); font-size:11px; overflow:hidden; }
+.chart-toolbar::before { content:"+"; flex:0 0 auto; color:var(--hot); font-weight:700; }
+.chat-chart-panel[open] .chart-toolbar::before { content:"-"; }
+.chart-toolbar strong { color:var(--ink); text-transform:uppercase; white-space:nowrap; }
+.chart-toolbar span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; }
+.chart-scroll { position:relative; overflow-x:auto; overflow-y:hidden; height:270px; background:var(--card); scrollbar-width:thin; }
+.chart-scroll canvas { display:block; height:100%; background:var(--card); cursor:crosshair; }
+.chart-tooltip { position:absolute; z-index:5; width:176px; padding:9px 10px; border:1px solid var(--line); background:var(--panel); color:var(--ink); box-shadow:3px 3px 0 var(--line); font-size:11px; line-height:1.45; pointer-events:none; }
+.chart-tooltip div:empty { height:6px; }
 .message { border:1px solid var(--line); border-radius:0; padding:12px 14px; background:var(--card); width:min(78%,780px); }
 .message.user { justify-self:end; background:var(--panel); }
 .message.assistant { justify-self:start; background:var(--card); }
@@ -95,6 +108,14 @@ pre { white-space:pre-wrap; word-break:break-word; background:var(--card); color
 .message-body a { color:var(--ink); text-decoration:underline; }
 .message-body table { width:100%; border-collapse:collapse; margin-top:8px; }
 .message-body td, .message-body th { border:1px solid var(--line); padding:6px 8px; text-align:left; }
+.message-backtest { margin-top:10px; border:1px solid var(--line); background:var(--panel); padding:0; }
+.message-backtest summary { min-height:32px; padding:8px 10px; color:var(--ink); font-size:11px; text-transform:uppercase; }
+.message-backtest-body { display:grid; gap:10px; padding:10px; border-top:1px solid var(--line); }
+.message-backtest-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
+.message-backtest-grid span { display:grid; gap:2px; padding:7px 8px; border:1px solid var(--soft-line); background:var(--card); min-width:0; }
+.message-backtest-grid small { color:var(--muted); font-size:10px; text-transform:uppercase; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.message-backtest-grid strong { color:var(--ink); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.message-chart-button { justify-self:start; min-height:30px; padding:6px 10px; }
 .composer { background:var(--panel); border-top:2px solid var(--line); padding:0; }
 .send-row { display:grid; grid-template-columns:minmax(0,1fr) 120px; border-top:1px solid var(--line); align-items:stretch; }
 .runner { position:relative; height:38px; overflow:hidden; visibility:hidden; border-right:1px solid var(--line); display:flex; align-items:center; gap:10px; padding-left:22px; color:var(--muted); }
@@ -118,9 +139,6 @@ pre { white-space:pre-wrap; word-break:break-word; background:var(--card); color
 .button-row button:last-child { border-right:0; }
 details { border:0; border-top:1px solid var(--line); background:var(--panel); padding:10px 14px; }
 summary { cursor:pointer; color:var(--hot); font-size:12px; text-transform:uppercase; }
-.chart-box { display:grid; gap:8px; padding-top:10px; }
-.chart-box canvas { display:block; width:100%; height:260px; border:1px solid var(--line); background:var(--card); }
-.chart-caption { color:var(--muted); font-size:11px; line-height:1.45; }
 .good { color:var(--ok); }
 .bad { color:var(--bad); }
 .warn { color:var(--warn); }

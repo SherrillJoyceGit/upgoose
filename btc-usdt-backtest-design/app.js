@@ -6,9 +6,13 @@ const statusText = document.getElementById('statusText');
 const statusDot = document.getElementById('statusDot');
 const modelForm = document.getElementById('modelForm');
 const strategyRecords = document.getElementById('strategyRecords');
+const chartPanel = document.getElementById('chatChartPanel');
+const chartScroll = document.getElementById('chartScroll');
+const chartTooltip = document.getElementById('chartTooltip');
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
 let state = { market: null, strategy: null, backtest: null, upgooseManifest: null, upgooseReport: null, sessionId: loadSessionId() };
+let chartState = { backtest: null, points: [], tradePoints: [], hoverIndex: null };
 let pendingSince = 0;
 let runnerTimer = 0;
 
@@ -21,6 +25,9 @@ document.getElementById('clearButton').addEventListener('click', clearConversati
 document.getElementById('newStrategyButton').addEventListener('click', newStrategySession);
 document.getElementById('strategyChat').addEventListener('submit', submitStrategyPrompt);
 document.getElementById('useModelApi').addEventListener('click', markModelApiInUse);
+document.getElementById('backtestChart').addEventListener('pointermove', handleChartPointerMove);
+document.getElementById('backtestChart').addEventListener('pointerleave', hideChartTooltip);
+chartScroll.addEventListener('scroll', hideChartTooltip);
 modelForm.addEventListener('submit', saveModelConfig);
 
 async function init() {
@@ -133,7 +140,11 @@ async function submitStrategyPrompt(event) {
     renderStrategy(data.strategy);
     renderBacktest(data.backtest);
     renderUpgooseReport(state.upgooseReport);
-    addMessage('assistant', strategyMessage(data.strategy, data.backtest));
+    addMessage('assistant', strategyMessage(data.strategy, data.backtest), {
+      strategy: data.strategy,
+      backtest: data.backtest,
+      openBacktest: true,
+    });
     await loadStrategyRecords();
     finishRunner('已生成');
     setStatus('ready', true);
@@ -149,7 +160,11 @@ async function submitStrategyPrompt(event) {
       renderStrategy(data.strategy);
       renderBacktest(data.backtest);
       renderUpgooseReport(state.upgooseReport);
-      addMessage('assistant', strategyMessage(data.strategy, data.backtest));
+      addMessage('assistant', strategyMessage(data.strategy, data.backtest), {
+        strategy: data.strategy,
+        backtest: data.backtest,
+        openBacktest: true,
+      });
       await loadStrategyRecords();
       finishRunner('已生成');
       setStatus('ready', true);
@@ -297,7 +312,7 @@ function renderStrategy(strategy) {
   }, null, 2);
 }
 
-function renderBacktest(backtest) {
+function renderBacktest(backtest, options = {}) {
   const metrics = backtest.metrics || {};
   document.getElementById('strategyReturn').textContent = pct(metrics.totalReturn);
   document.getElementById('tradeCount').textContent = metrics.trades ?? '-';
@@ -309,7 +324,11 @@ function renderBacktest(backtest) {
     limitations: backtest.limitations || [],
   }, null, 2);
   document.getElementById('playbookPreview').textContent = JSON.stringify(backtest.playbook || {}, null, 2);
-  renderBacktestChart(backtest);
+  renderBacktestChart(backtest, { openChart: options.openChart !== false, scrollToEnd: options.scrollToEnd });
+}
+
+function showBacktestInChart(backtest) {
+  renderBacktest(backtest, { openChart: true });
 }
 
 function renderUpgooseManifest(manifest) {
@@ -331,35 +350,95 @@ function renderUpgooseReport(report) {
     : '等待策略生成后输出。';
 }
 
-function addMessage(role, content) {
+function addMessage(role, content, options = {}) {
   const message = document.createElement('div');
   message.className = `message ${role}`;
-  message.innerHTML = `<b>${escapeHtml(role)}</b><div class="message-body">${markdownToHtml(content)}</div>`;
+
+  const label = document.createElement('b');
+  label.textContent = role;
+  const body = document.createElement('div');
+  body.className = 'message-body';
+  body.innerHTML = markdownToHtml(content);
+
+  message.append(label, body);
+  if (options.backtest) {
+    message.appendChild(createBacktestMessageCard(options.backtest, options.strategy, options.openBacktest));
+  }
+
   messagesBox.appendChild(message);
   messagesBox.scrollTop = messagesBox.scrollHeight;
 }
 
-function renderBacktestChart(backtest) {
+function createBacktestMessageCard(backtest, strategy, open = false) {
+  const metrics = backtest.metrics || {};
+  const details = document.createElement('details');
+  details.className = 'message-backtest';
+  details.open = Boolean(open);
+
+  const summary = document.createElement('summary');
+  summary.textContent = `Backtest Result · ${pct(metrics.totalReturn)} · ${metrics.trades ?? 0} trades`;
+
+  const body = document.createElement('div');
+  body.className = 'message-backtest-body';
+
+  const grid = document.createElement('div');
+  grid.className = 'message-backtest-grid';
+  grid.append(
+    metricPill('Final', money.format(metrics.finalValue ?? 0)),
+    metricPill('Return', pct(metrics.totalReturn)),
+    metricPill('Max DD', pct(metrics.maxDrawdown)),
+    metricPill('Win Rate', pct(metrics.winRate)),
+    metricPill('Trades', String(metrics.trades ?? 0)),
+    metricPill('Strategy', strategy?.name || 'generated')
+  );
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary message-chart-button';
+  button.textContent = 'View Chart';
+  button.addEventListener('click', (event) => {
+    event.preventDefault();
+    showBacktestInChart(backtest);
+  });
+
+  body.append(grid, button);
+  details.append(summary, body);
+  return details;
+}
+
+function metricPill(label, value) {
+  const item = document.createElement('span');
+  item.innerHTML = `<small>${escapeHtml(label)}</small><strong>${escapeHtml(value)}</strong>`;
+  return item;
+}
+
+function renderBacktestChart(backtest, options = {}) {
   const canvas = document.getElementById('backtestChart');
   const caption = document.getElementById('chartCaption');
   if (!canvas || !caption) return;
+  if (chartPanel && options.openChart !== false) chartPanel.open = true;
   const ctx = canvas.getContext('2d');
   const curve = backtest.equityCurve || backtest.curve || [];
   const trades = backtest.trades || [];
-  const width = canvas.clientWidth || canvas.width;
-  const height = canvas.clientHeight || canvas.height;
+  const visibleWidth = Math.max(420, chartScroll.clientWidth || canvas.clientWidth || 720);
+  const width = Math.max(visibleWidth, curve.length * 9, 960);
+  const height = Math.max(300, Math.min(360, chartScroll.clientHeight || 320));
   const ratio = window.devicePixelRatio || 1;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
   canvas.width = Math.floor(width * ratio);
   canvas.height = Math.floor(height * ratio);
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
+  chartState = { backtest, points: [], tradePoints: [], hoverIndex: chartState.hoverIndex };
 
   if (curve.length < 2) {
     caption.textContent = '样本不足，暂无可绘制净值曲线。';
+    hideChartTooltip();
     return;
   }
 
-  const pad = { left: 46, right: 14, top: 18, bottom: 34 };
+  const pad = { left: 58, right: 18, top: 26, bottom: 44 };
   const values = curve.map((point) => Number(point.value)).filter(Number.isFinite);
   const minValue = Math.min(...values);
   const maxValue = Math.max(...values);
@@ -372,23 +451,33 @@ function renderBacktestChart(backtest) {
   const ok = css.getPropertyValue('--ok').trim() || '#0b7f3a';
   const bad = css.getPropertyValue('--bad').trim() || '#b32222';
   const line = css.getPropertyValue('--line').trim() || '#111';
+  const softLine = css.getPropertyValue('--soft-line').trim() || 'rgba(128,128,128,.2)';
 
-  ctx.strokeStyle = 'rgba(128,128,128,.25)';
+  ctx.fillStyle = css.getPropertyValue('--card').trim() || '#fff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.strokeStyle = softLine;
   ctx.lineWidth = 1;
-  for (let i = 0; i < 4; i += 1) {
-    const y = pad.top + (i / 3) * (height - pad.top - pad.bottom);
+  for (let i = 0; i <= 4; i += 1) {
+    const y = pad.top + (i / 4) * (height - pad.top - pad.bottom);
     ctx.beginPath();
     ctx.moveTo(pad.left, y);
     ctx.lineTo(width - pad.right, y);
     ctx.stroke();
   }
+  for (let i = 0; i <= 6; i += 1) {
+    const x = pad.left + (i / 6) * (width - pad.left - pad.right);
+    ctx.beginPath();
+    ctx.moveTo(x, pad.top);
+    ctx.lineTo(x, height - pad.bottom);
+    ctx.stroke();
+  }
 
   ctx.strokeStyle = line;
-  ctx.lineWidth = 1;
   ctx.strokeRect(pad.left, pad.top, width - pad.left - pad.right, height - pad.top - pad.bottom);
 
-  ctx.strokeStyle = ink;
-  ctx.lineWidth = 2;
+  const gradient = ctx.createLinearGradient(0, pad.top, 0, height - pad.bottom);
+  gradient.addColorStop(0, 'rgba(11,127,58,.22)');
+  gradient.addColorStop(1, 'rgba(11,127,58,0)');
   ctx.beginPath();
   curve.forEach((point, index) => {
     const x = xFor(index);
@@ -396,31 +485,117 @@ function renderBacktestChart(backtest) {
     if (index === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
+  ctx.lineTo(xFor(curve.length - 1), height - pad.bottom);
+  ctx.lineTo(xFor(0), height - pad.bottom);
+  ctx.closePath();
+  ctx.fillStyle = gradient;
+  ctx.fill();
+
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  chartState.points = curve.map((point, index) => {
+    const x = xFor(index);
+    const y = yFor(Number(point.value));
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+    return { x, y, index, point };
+  });
   ctx.stroke();
 
-  trades.forEach((trade) => {
+  chartState.tradePoints = trades.map((trade) => {
     const pointIndex = Number.isFinite(Number(trade.index)) ? Number(trade.index) : curve.findIndex((point) => point.time === trade.date);
-    if (pointIndex < 0 || pointIndex >= curve.length) return;
+    if (pointIndex < 0 || pointIndex >= curve.length) return null;
     const point = curve[pointIndex];
-    const x = xFor(pointIndex);
-    const y = yFor(Number(point.value));
-    ctx.fillStyle = trade.side === 'BUY' ? ok : bad;
+    return { x: xFor(pointIndex), y: yFor(Number(point.value)), index: pointIndex, point, trade };
+  }).filter(Boolean);
+
+  chartState.tradePoints.forEach(({ x, y, trade }) => {
+    const isBuy = trade.side === 'BUY';
+    ctx.fillStyle = isBuy ? ok : bad;
+    ctx.strokeStyle = line;
     ctx.beginPath();
-    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.moveTo(x, isBuy ? y - 8 : y + 8);
+    ctx.lineTo(x - 7, isBuy ? y + 6 : y - 6);
+    ctx.lineTo(x + 7, isBuy ? y + 6 : y - 6);
+    ctx.closePath();
     ctx.fill();
+    ctx.stroke();
   });
+
+  if (Number.isInteger(chartState.hoverIndex)) {
+    const hover = chartState.points[chartState.hoverIndex];
+    if (hover) {
+      ctx.strokeStyle = muted;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(hover.x, pad.top);
+      ctx.lineTo(hover.x, height - pad.bottom);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = ink;
+      ctx.beginPath();
+      ctx.arc(hover.x, hover.y, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
 
   ctx.fillStyle = muted;
   ctx.font = '11px "Courier New", monospace';
-  ctx.fillText(money.format(minValue), 4, height - pad.bottom + 4);
-  ctx.fillText(money.format(maxValue), 4, pad.top + 4);
-  ctx.fillText(curve[0].time || '', pad.left, height - 12);
+  ctx.fillText(money.format(minValue), 6, height - pad.bottom + 4);
+  ctx.fillText(money.format(maxValue), 6, pad.top + 4);
+  ctx.fillText(curve[0].time || '', pad.left, height - 14);
   ctx.textAlign = 'right';
-  ctx.fillText(curve.at(-1).time || '', width - pad.right, height - 12);
+  ctx.fillText(curve.at(-1).time || '', width - pad.right, height - 14);
   ctx.textAlign = 'left';
 
   const metrics = backtest.metrics || {};
   caption.textContent = `净值 ${money.format(metrics.finalValue || curve.at(-1).value)} / 收益 ${pct(metrics.totalReturn)} / 最大回撤 ${pct(metrics.maxDrawdown)} / 交易 ${metrics.trades ?? trades.length} 次`;
+  if (options.scrollToEnd !== false) chartScroll.scrollLeft = chartScroll.scrollWidth;
+}
+
+function handleChartPointerMove(event) {
+  if (!chartState.points.length) return;
+  const canvas = event.currentTarget;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  let nearest = chartState.points[0];
+  for (const point of chartState.points) {
+    if (Math.abs(point.x - x) < Math.abs(nearest.x - x)) nearest = point;
+  }
+  chartState.hoverIndex = nearest.index;
+  renderBacktestChart(chartState.backtest, { scrollToEnd: false });
+
+  const tradePoint = chartState.tradePoints.find((item) => item.index === nearest.index || Math.hypot(item.x - nearest.x, item.y - nearest.y) < 14);
+  const point = nearest.point;
+  const rows = [
+    `<b>${escapeHtml(point.time || '-')}</b>`,
+    `收盘价 ${money.format(point.close || point.price || 0)}`,
+    `净值 ${money.format(point.value || 0)}`,
+  ];
+  if (Number.isFinite(Number(point.fast))) rows.push(`Fast MA ${Number(point.fast).toFixed(2)}`);
+  if (Number.isFinite(Number(point.slow))) rows.push(`Slow MA ${Number(point.slow).toFixed(2)}`);
+  if (Number.isFinite(Number(point.rsi))) rows.push(`RSI ${Number(point.rsi).toFixed(2)}`);
+  if (tradePoint?.trade) {
+    rows.push('');
+    rows.push(`<strong class="${tradePoint.trade.side === 'BUY' ? 'good' : 'bad'}">${escapeHtml(tradePoint.trade.side)}</strong> ${money.format(tradePoint.trade.price || point.close || 0)}`);
+    rows.push(escapeHtml(tradePoint.trade.reason || 'signal'));
+  }
+
+  chartTooltip.innerHTML = rows.map((row) => `<div>${row}</div>`).join('');
+  chartTooltip.hidden = false;
+  const left = Math.min(Math.max(nearest.x + 14, chartScroll.scrollLeft + 8), chartScroll.scrollLeft + chartScroll.clientWidth - 190);
+  const top = Math.max(8, nearest.y - 78);
+  chartTooltip.style.left = `${left}px`;
+  chartTooltip.style.top = `${top}px`;
+}
+
+function hideChartTooltip() {
+  if (chartTooltip) chartTooltip.hidden = true;
+  if (chartState.hoverIndex !== null) {
+    chartState.hoverIndex = null;
+    if (chartState.backtest) renderBacktestChart(chartState.backtest, { openChart: false, scrollToEnd: false });
+  }
 }
 
 function clearBacktestChart() {
@@ -428,8 +603,11 @@ function clearBacktestChart() {
   const caption = document.getElementById('chartCaption');
   if (!canvas || !caption) return;
   const ctx = canvas.getContext('2d');
+  chartState = { backtest: null, points: [], tradePoints: [], hoverIndex: null };
+  hideChartTooltip();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   caption.textContent = '等待策略生成后绘制净值曲线。';
+  if (chartPanel) chartPanel.open = false;
 }
 
 function clearConversation() {
@@ -515,7 +693,14 @@ function renderSessionDetail(data) {
   if (!messages.length) {
     addMessage('assistant', '该策略记录暂无消息。继续输入会追加到这个会话。');
   } else {
-    messages.forEach((message) => addMessage(message.role || 'system', message.content || ''));
+    messages.forEach((message) => {
+      const payload = message.payload || {};
+      addMessage(message.role || 'system', message.content || '', {
+        strategy: payload.strategy,
+        backtest: payload.backtest,
+        openBacktest: false,
+      });
+    });
   }
 
   const run = data.latestRun;
@@ -524,7 +709,7 @@ function renderSessionDetail(data) {
     state.backtest = run.backtest;
     state.upgooseReport = run.strategy.upgooseReport || run.strategy.upgoose?.report || null;
     renderStrategy(run.strategy);
-    renderBacktest(run.backtest);
+    renderBacktest(run.backtest, { openChart: false });
     renderUpgooseReport(state.upgooseReport);
     return;
   }

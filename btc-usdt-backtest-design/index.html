@@ -47,6 +47,16 @@
             <div class="message-body">描述你想要的策略。我会先调用右侧配置的自定义 API/key 生成策略，再用数据库中的 BTC/USDT 数据回测。当前支持均线交叉 + RSI 风控参数。</div>
           </div>
         </div>
+        <details class="chat-chart-panel" id="chatChartPanel">
+          <summary class="chart-toolbar">
+            <strong>Backtest Chart</strong>
+            <span id="chartCaption">等待策略生成后绘制净值曲线。</span>
+          </summary>
+          <div class="chart-scroll" id="chartScroll">
+            <canvas id="backtestChart" width="960" height="320" aria-label="Backtest equity chart"></canvas>
+            <div class="chart-tooltip" id="chartTooltip" hidden></div>
+          </div>
+        </details>
         <form class="composer" id="strategyChat">
           <label>Strategy Request</label>
           <textarea id="agentInput" name="prompt" placeholder="例如：用 20 日均线上穿 60 日均线买入，RSI 超过 80 或跌破慢均线卖出，满仓，手续费 8bps，滑点 5bps。"></textarea>
@@ -83,13 +93,6 @@
           <details open>
             <summary>Generated Strategy</summary>
             <pre id="strategyPreview">等待聊天生成策略。</pre>
-          </details>
-          <details open>
-            <summary>Backtest Chart</summary>
-            <div class="chart-box">
-              <canvas id="backtestChart" width="720" height="260" aria-label="Backtest equity chart"></canvas>
-              <div class="chart-caption" id="chartCaption">等待策略生成后绘制净值曲线。</div>
-            </div>
           </details>
           <details open>
             <summary>Backtest Result</summary>

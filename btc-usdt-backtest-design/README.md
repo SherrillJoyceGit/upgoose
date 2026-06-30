@@ -8,9 +8,9 @@
 
 ```bash
 cd btc-usdt-backtest-design
-export PGHOST=pgm-6weo23jpff7mz866qo.pgsql.japan.rds.aliyuncs.com
+export PGHOST=your-postgres-host.example.com
 export PGPORT=5432
-export PGUSER=samplerole
+export PGUSER=your_postgres_user
 export PGDATABASE=postgres
 export PGPASSWORD='你的数据库密码'
 npm start

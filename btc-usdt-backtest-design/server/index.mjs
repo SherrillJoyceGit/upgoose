@@ -13,9 +13,9 @@ const rootDir = path.resolve(__dirname, '..');
 const port = Number(process.env.PORT || 4173);
 
 const pgConfig = {
-  host: process.env.PGHOST || 'pgm-6weo23jpff7mz866qo.pgsql.japan.rds.aliyuncs.com',
+  host: process.env.PGHOST || 'localhost',
   port: process.env.PGPORT || '5432',
-  user: process.env.PGUSER || 'samplerole',
+  user: process.env.PGUSER || 'postgres',
   database: process.env.PGDATABASE || 'postgres',
   password: process.env.PGPASSWORD || '',
 };

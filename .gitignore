@@ -6,6 +6,27 @@ output/
 .env
 .env.*
 !.env.example
+*.env.local
+.envrc
+.pgpass
+.pg_service.conf
+credentials*
+credential*
+secrets*
+secret*
+password*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+service-account*.json
+*service-account*.json
 
 # Dependencies and build output
 node_modules/

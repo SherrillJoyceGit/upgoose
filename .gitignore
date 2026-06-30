@@ -16,3 +16,4 @@ coverage/
 # Logs and temporary files
 *.log
 .DS_Store
+temp/

@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -21,11 +22,14 @@ const pgConfig = {
 
 let modelConfig = {
   apiBaseUrl: '',
+  apiKey: '',
   apiKeyMasked: '',
   model: 'gpt-4.1-mini',
   connected: false,
   updatedAt: null,
 };
+
+await ensureAppSchema();
 
 const server = createServer(async (req, res) => {
   try {
@@ -48,13 +52,14 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/ai/config' && req.method === 'GET') {
-      return sendJson(res, modelConfig);
+      const { apiKey, ...safeConfig } = modelConfig;
+      return sendJson(res, safeConfig);
     }
 
     if (url.pathname === '/api/ai/config' && req.method === 'POST') {
       const body = await readJson(req);
-      const apiBaseUrl = String(body.apiBaseUrl || '').trim();
-      const apiKey = String(body.apiKey || '').trim();
+      const apiBaseUrl = normalizeModelApiBaseUrl(body.apiBaseUrl || 'https://api.openai.com/v1');
+      const apiKey = String(body.apiKey || modelConfig.apiKey || '').trim();
       const model = String(body.model || 'gpt-4.1-mini').trim();
 
       if (!/^https?:\/\//.test(apiBaseUrl)) {
@@ -62,14 +67,72 @@ const server = createServer(async (req, res) => {
       }
       if (!apiKey) return sendJson(res, { ok: false, error: '请填写 API key。' }, 400);
 
-      modelConfig = {
+      const nextConfig = {
         apiBaseUrl,
+        apiKey,
         apiKeyMasked: maskKey(apiKey),
         model,
         connected: true,
         updatedAt: new Date().toISOString(),
       };
-      return sendJson(res, { ok: true, config: modelConfig });
+      if (body.test !== false) await testModelConnection(nextConfig);
+      modelConfig = nextConfig;
+      const { apiKey: _apiKey, ...safeConfig } = modelConfig;
+      return sendJson(res, { ok: true, config: safeConfig });
+    }
+
+    if (url.pathname === '/api/ai/strategy' && req.method === 'POST') {
+      const body = await readJson(req);
+      const session = await ensureStrategySession(body.sessionId, body.prompt || '');
+      await saveSessionMessage(session.sessionId, 'user', body.prompt || '');
+      try {
+        const candles = await loadBtcUsdtDaily();
+        const generated = await generateStrategyFromPrompt(body.prompt || '', candles);
+        const config = normalizeBacktestRequest(requireGeneratedConfig(generated.config, generated.raw), candles);
+        const backtest = runBacktest(candles, config);
+        await saveStrategyRun(session.sessionId, body.prompt || '', generated, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest });
+      } catch (error) {
+        if (!body.allowFallback) {
+          await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error) });
+        }
+        throw error;
+      }
+    }
+
+    if (url.pathname === '/api/ai/strategy/direct' && req.method === 'POST') {
+      const body = await readJson(req);
+      const session = await ensureStrategySession(body.sessionId, body.prompt || '');
+      try {
+        const candles = await loadBtcUsdtDaily();
+        const generated = normalizeExternalStrategy(body.strategy, body.raw || '', body.model || modelConfig.model);
+        const config = normalizeBacktestRequest(requireGeneratedConfig(generated.config, generated.raw), candles);
+        const backtest = runBacktest(candles, config);
+        await saveStrategyRun(session.sessionId, body.prompt || '', generated, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, source: 'browser_direct' });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, strategy: generated, backtest });
+      } catch (error) {
+        await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error), source: 'browser_direct' });
+        throw error;
+      }
+    }
+
+    if (url.pathname === '/api/sessions' && req.method === 'GET') {
+      return sendJson(res, { ok: true, sessions: await listStrategySessions() });
+    }
+
+    if (url.pathname.startsWith('/api/sessions/') && req.method === 'GET') {
+      const sessionId = decodeURIComponent(url.pathname.replace('/api/sessions/', ''));
+      const detail = await loadStrategySession(sessionId);
+      if (!detail.session) return sendJson(res, { ok: false, error: '策略记录不存在' }, 404);
+      return sendJson(res, { ok: true, ...detail });
+    }
+
+    if (url.pathname.startsWith('/api/sessions/') && req.method === 'DELETE') {
+      const sessionId = decodeURIComponent(url.pathname.replace('/api/sessions/', ''));
+      await deleteStrategySession(sessionId);
+      return sendJson(res, { ok: true });
     }
 
     if (url.pathname === '/api/ai/digest' && req.method === 'POST') {
@@ -94,20 +157,37 @@ async function getDbHealth() {
 
 async function loadBtcUsdtDaily() {
   const sql = `
+    with latest_import as (
+      select import_id, asset_symbol, source, source_ticker, timespan, from_date, to_date, rows_inserted, created_at
+      from public.market_data_imports
+      where asset_symbol = 'BTC/USDT'
+        and timespan = '1 day'
+        and status = 'done'
+        and rows_inserted > 0
+      order by created_at desc, import_id desc
+      limit 1
+    )
     select
       d.date::text as time,
       d.open::float8 as open,
       d.high::float8 as high,
       d.low::float8 as low,
       d.close::float8 as close,
-      coalesce(d.volume, 0)::float8 as volume
-    from public.market_daily d
-    join public.assets a on a.asset_id = d.asset_id
-    where a.symbol = 'BTC/USDT'
+      coalesce(d.volume, 0)::float8 as volume,
+      i.import_id::text as import_id,
+      i.source as import_source,
+      i.source_ticker as import_ticker,
+      i.from_date::text as import_from,
+      i.to_date::text as import_to,
+      i.rows_inserted::text as import_rows
+    from latest_import i
+    join public.assets a on a.symbol = i.asset_symbol
+    join public.market_daily d on d.asset_id = a.asset_id
+      and d.date between i.from_date and i.to_date
     order by d.date asc
   `;
   const rows = await psqlRows(sql);
-  if (!rows.length) throw new Error('数据库中没有找到 BTC/USDT 日线数据。');
+  if (!rows.length) throw new Error('market_data_imports 中没有可用的 BTC/USDT 成功导入记录。');
   return rows.map((row) => ({
     time: row.time,
     open: Number(row.open),
@@ -115,6 +195,14 @@ async function loadBtcUsdtDaily() {
     low: Number(row.low),
     close: Number(row.close),
     volume: Number(row.volume),
+    import: {
+      importId: Number(row.import_id),
+      source: row.import_source,
+      ticker: row.import_ticker,
+      from: row.import_from,
+      to: row.import_to,
+      rowsInserted: Number(row.import_rows),
+    },
   }));
 }
 
@@ -127,11 +215,191 @@ async function psqlRows(sql) {
     '-U', pgConfig.user,
     '-d', pgConfig.database,
     '-X', '-q', '-t', '-A',
-    '-F', '\t',
-    '-c', `copy (${sql}) to stdout with csv header delimiter E'\t' quote E'\b'`,
+    '-c', `select coalesce(json_agg(row_to_json(rows)), '[]'::json) from (${sql}) rows`,
   ];
   const { stdout } = await execFileAsync('psql', args, { env, timeout: 20000, maxBuffer: 1024 * 1024 * 8 });
-  return parseTsv(stdout);
+  return JSON.parse(stdout.trim() || '[]');
+}
+
+async function psqlExec(sql) {
+  const env = { ...process.env };
+  if (pgConfig.password) env.PGPASSWORD = pgConfig.password;
+  const args = ['-h', pgConfig.host, '-p', String(pgConfig.port), '-U', pgConfig.user, '-d', pgConfig.database, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-c', sql];
+  await execFileAsync('psql', args, { env, timeout: 20000, maxBuffer: 1024 * 1024 * 4 });
+}
+
+async function ensureAppSchema() {
+  await psqlExec(`
+    create table if not exists public.app_users (
+      user_id text primary key,
+      display_name text not null,
+      auth_provider text not null default 'anonymous',
+      external_subject text,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      unique (auth_provider, external_subject)
+    );
+
+    create table if not exists public.strategy_sessions (
+      session_id text primary key,
+      user_id text not null references public.app_users(user_id),
+      title text not null,
+      status text not null default 'active',
+      source_table text not null default 'market_data_imports',
+      symbol text not null default 'BTC/USDT',
+      model text,
+      api_base_url text,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now()
+    );
+
+    create table if not exists public.strategy_messages (
+      message_id text primary key,
+      session_id text not null references public.strategy_sessions(session_id) on delete cascade,
+      role text not null check (role in ('user', 'assistant', 'system')),
+      content text not null,
+      payload jsonb,
+      created_at timestamptz not null default now()
+    );
+
+    create table if not exists public.strategy_runs (
+      run_id text primary key,
+      session_id text not null references public.strategy_sessions(session_id) on delete cascade,
+      user_prompt text not null,
+      strategy jsonb not null,
+      backtest jsonb not null,
+      created_at timestamptz not null default now()
+    );
+
+    create index if not exists idx_strategy_sessions_user_updated on public.strategy_sessions(user_id, updated_at desc);
+    create index if not exists idx_strategy_messages_session_created on public.strategy_messages(session_id, created_at asc);
+    create index if not exists idx_strategy_runs_session_created on public.strategy_runs(session_id, created_at desc);
+
+    insert into public.app_users (user_id, display_name, auth_provider, external_subject)
+    values ('anonymous', 'Anonymous User', 'anonymous', 'anonymous')
+    on conflict (user_id) do nothing;
+  `);
+}
+
+async function ensureStrategySession(sessionId, prompt) {
+  const safeSessionId = String(sessionId || '').trim() || `session-${randomUUID()}`;
+  const title = deriveSessionTitle(prompt);
+  await psqlExec(`
+    insert into public.strategy_sessions (session_id, user_id, title, model, api_base_url)
+    values (${sqlLiteral(safeSessionId)}, 'anonymous', ${sqlLiteral(title)}, ${sqlLiteral(modelConfig.model)}, ${sqlLiteral(modelConfig.apiBaseUrl)})
+    on conflict (session_id) do update set
+      title = case when public.strategy_sessions.title = '新策略会话' then excluded.title else public.strategy_sessions.title end,
+      model = excluded.model,
+      api_base_url = excluded.api_base_url,
+      updated_at = now();
+  `);
+  return { sessionId: safeSessionId, title };
+}
+
+async function saveSessionMessage(sessionId, role, content, payload = null) {
+  await psqlExec(`
+    insert into public.strategy_messages (message_id, session_id, role, content, payload)
+    values (${sqlLiteral(`msg-${randomUUID()}`)}, ${sqlLiteral(sessionId)}, ${sqlLiteral(role)}, ${sqlLiteral(String(content || ''))}, ${jsonLiteral(payload)});
+    update public.strategy_sessions set updated_at = now() where session_id = ${sqlLiteral(sessionId)};
+  `);
+}
+
+async function saveStrategyRun(sessionId, prompt, strategy, backtest) {
+  await psqlExec(`
+    insert into public.strategy_runs (run_id, session_id, user_prompt, strategy, backtest)
+    values (${sqlLiteral(`run-${randomUUID()}`)}, ${sqlLiteral(sessionId)}, ${sqlLiteral(prompt)}, ${jsonLiteral(strategy)}, ${jsonLiteral(backtest)});
+  `);
+}
+
+async function deleteStrategySession(sessionId) {
+  await psqlExec(`delete from public.strategy_sessions where user_id = 'anonymous' and session_id = ${sqlLiteral(sessionId)};`);
+}
+
+async function listStrategySessions() {
+  return psqlRows(`
+    select s.session_id, s.title, s.status, s.symbol, s.model, s.api_base_url,
+      s.created_at::text, s.updated_at::text,
+      count(m.message_id)::text as message_count,
+      max(left(m.content, 120)) filter (where m.created_at = latest.last_message_at) as last_content
+    from public.strategy_sessions s
+    left join public.strategy_messages m on m.session_id = s.session_id
+    left join (
+      select session_id, max(created_at) as last_message_at
+      from public.strategy_messages
+      group by session_id
+    ) latest on latest.session_id = s.session_id
+    where s.user_id = 'anonymous'
+    group by s.session_id, latest.last_message_at
+    order by s.updated_at desc
+    limit 50
+  `);
+}
+
+async function loadStrategySession(sessionId) {
+  const sessions = await psqlRows(`
+    select session_id, title, status, symbol, model, api_base_url, created_at::text, updated_at::text
+    from public.strategy_sessions
+    where user_id = 'anonymous' and session_id = ${sqlLiteral(sessionId)}
+    limit 1
+  `);
+  const session = sessions[0] || null;
+  if (!session) return { session: null, messages: [], latestRun: null };
+
+  const messages = await psqlRows(`
+    select message_id, role, content, coalesce(payload::text, '') as payload, created_at::text
+    from public.strategy_messages
+    where session_id = ${sqlLiteral(sessionId)}
+    order by created_at asc
+  `);
+  const runs = await psqlRows(`
+    select run_id, user_prompt, strategy::text as strategy, backtest::text as backtest, created_at::text
+    from public.strategy_runs
+    where session_id = ${sqlLiteral(sessionId)}
+    order by created_at desc
+    limit 1
+  `);
+  const latestRun = runs[0]
+    ? { ...runs[0], strategy: parseJsonText(runs[0].strategy), backtest: parseJsonText(runs[0].backtest) }
+    : null;
+
+  return {
+    session,
+    messages: messages.map((message) => ({ ...message, payload: parseJsonText(message.payload) })),
+    latestRun,
+  };
+}
+
+function deriveSessionTitle(prompt) {
+  const text = String(prompt || '').replace(/\s+/g, ' ').trim();
+  return text ? text.slice(0, 40) : '新策略会话';
+}
+
+function strategyMessageForStorage(strategy, backtest) {
+  const metrics = backtest.metrics || {};
+  return [
+    `策略：${strategy.name || 'AI Generated Strategy'}`,
+    strategy.summary || '',
+    `回测收益：${formatPct(metrics.totalReturn)}，最大回撤：${formatPct(metrics.maxDrawdown)}，交易次数：${metrics.trades ?? 0}`,
+  ].filter(Boolean).join('\n');
+}
+
+function sqlLiteral(value) {
+  if (value === null || value === undefined || value === '') return 'null';
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function jsonLiteral(value) {
+  if (value === null || value === undefined) return 'null';
+  return `${sqlLiteral(JSON.stringify(value))}::jsonb`;
+}
+
+function parseJsonText(value) {
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
 }
 
 function parseTsv(text) {
@@ -151,7 +419,11 @@ function buildMarketSnapshot(candles) {
   const closes = candles.map((row) => row.close);
   return {
     symbol: 'BTC/USDT',
-    source: 'postgres.public.market_daily',
+    source: {
+      table: 'postgres.public.market_data_imports',
+      candleTable: 'postgres.public.market_daily',
+      import: first.import,
+    },
     latest,
     range: { start: first.time, end: latest.time, candles: candles.length },
     metrics: {
@@ -247,7 +519,7 @@ function runBacktest(candles, config) {
     dd: metrics.maxDrawdown,
     playbook: buildCryptoPlaybook(config),
     assumptions: [
-      'BTC/USDT 使用 PostgreSQL RDS public.market_daily 日线数据。',
+      'BTC/USDT 先读取 public.market_data_imports 最新成功导入记录，再使用对应区间的行情数据。',
       '策略仅做研究回测，不触发真实交易。',
       '成交按当日收盘价估算，并扣除手续费与滑点。',
     ],
@@ -273,6 +545,327 @@ function buildCryptoPlaybook(config) {
   };
 }
 
+async function generateStrategyFromPrompt(prompt, candles) {
+  if (!prompt.trim()) throw new Error('请输入想要生成的策略。');
+  if (!modelConfig.connected || !modelConfig.apiBaseUrl || !modelConfig.apiKey) {
+    throw new Error('请先在右侧配置并测试自定义大模型 API 地址与 Key。');
+  }
+
+  const first = candles[0];
+  const last = candles.at(-1);
+  const system = [
+    '你是量化策略研究助手。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
+    '根据用户中文需求，为 BTC/USDT 日线数据生成可回测策略参数，不要忽略用户需求。',
+    '当前后端支持 MA crossover + RSI filter 参数；如果用户给了周期、阈值、仓位、成本，必须映射到 config。',
+    'JSON schema: {"name": string, "summary": string, "rationale": string[], "config": {"startDate": string, "endDate": string, "initialCapital": number, "fastWindow": number, "slowWindow": number, "rsiWindow": number, "rsiCeiling": number, "feeBps": number, "slippageBps": number, "positionSizing": number}}。',
+    'config 必须包含 fastWindow、slowWindow、rsiWindow、rsiCeiling、feeBps、slippageBps、positionSizing；缺一不可。',
+    `可用数据范围：${first.time} 到 ${last.time}，startDate/endDate 必须在范围内。`,
+  ].join('\n');
+
+  const data = await callChatCompletions(modelConfig, [
+    { role: 'system', content: system },
+    { role: 'user', content: prompt },
+  ], { json: true, maxTokens: 1000, timeoutMs: 120000 });
+
+  const text = extractModelText(data);
+  const parsed = parseStrategyJson(text);
+  const config = requireGeneratedConfig(parsed.config || parsed, text);
+  return {
+    name: parsed.name || 'AI Generated BTC/USDT Strategy',
+    summary: parsed.summary || '模型已生成可执行策略参数。',
+    rationale: Array.isArray(parsed.rationale) ? parsed.rationale : [],
+    config,
+    raw: text,
+    model: modelConfig.model,
+    apiBaseUrl: modelConfig.apiBaseUrl,
+  };
+}
+
+function normalizeModelApiBaseUrl(value) {
+  const raw = String(value || '').trim() || 'https://api.openai.com/v1';
+  if (!/^https?:\/\//.test(raw)) return raw;
+  const trimmed = raw.replace(/\/+$/, '');
+  if (/\/chat\/completions$/.test(trimmed)) return trimmed.replace(/\/chat\/completions$/, '');
+  if (/\/responses$/.test(trimmed)) return trimmed.replace(/\/responses$/, '');
+  if (/\/v1$/.test(trimmed)) return trimmed;
+  return `${trimmed}/v1`;
+}
+
+function chatCompletionsUrl(apiBaseUrl) {
+  return `${String(apiBaseUrl || '').replace(/\/+$/, '')}/chat/completions`;
+}
+
+function responsesUrl(apiBaseUrl) {
+  return `${String(apiBaseUrl || '').replace(/\/+$/, '')}/responses`;
+}
+
+async function testModelConnection(config) {
+  const data = await callChatCompletions(config, [
+    { role: 'system', content: '你是 API 连通性测试助手。' },
+    { role: 'user', content: '返回 ok 两个字。' },
+  ], { timeoutMs: 45000 });
+  const text = extractModelText(data);
+  if (!text.trim()) throw new Error('大模型 API 已响应，但没有返回可读取内容。');
+}
+
+async function callChatCompletions(config, messages, options = {}) {
+  const { timeoutMs = 30000 } = options;
+  const attempts = [
+    { endpoint: 'chat', transport: 'fetch', stream: true },
+    { endpoint: 'chat', transport: 'curl', stream: true },
+    { endpoint: 'chat', transport: 'fetch', stream: false },
+    { endpoint: 'chat', transport: 'curl', stream: false },
+    { endpoint: 'responses', transport: 'fetch', stream: false },
+    { endpoint: 'responses', transport: 'curl', stream: false },
+  ];
+  const failures = [];
+
+  for (const attempt of attempts) {
+    const requestBody = attempt.endpoint === 'responses'
+      ? buildResponsesRequestBody(config, messages)
+      : buildChatRequestBody(config, messages, attempt.stream);
+    try {
+      return attempt.transport === 'curl'
+        ? await postModelWithCurl(config, attempt.endpoint, requestBody, timeoutMs)
+        : await postModelWithFetch(config, attempt.endpoint, requestBody, timeoutMs);
+    } catch (error) {
+      failures.push(`${attempt.endpoint}/${attempt.transport}${attempt.stream ? '+stream' : ''}: ${describeModelError(error)}`);
+      if (error.httpStatus && !isRetryableModelHttpError(error)) throw error;
+    }
+  }
+
+  throw new Error(`${formatModelFetchError(failures, config)}${await buildModelEndpointHint(config)}`);
+}
+
+function buildChatRequestBody(config, messages, stream = false) {
+  return {
+    model: config.model,
+    messages,
+    stream,
+  };
+}
+
+function buildResponsesRequestBody(config, messages) {
+  const instructions = messages
+    .filter((message) => message.role === 'system')
+    .map((message) => String(message.content || ''))
+    .join('\n');
+  const input = messages
+    .filter((message) => message.role !== 'system')
+    .map((message) => ({
+      role: message.role === 'assistant' ? 'assistant' : 'user',
+      content: String(message.content || ''),
+    }));
+  return {
+    model: config.model,
+    ...(instructions ? { instructions } : {}),
+    input: input.length ? input : messagesToPlainInput(messages),
+  };
+}
+
+function messagesToPlainInput(messages) {
+  return messages.map((message) => `${message.role}: ${message.content || ''}`).join('\n\n');
+}
+
+function modelEndpointUrl(config, endpoint) {
+  return endpoint === 'responses' ? responsesUrl(config.apiBaseUrl) : chatCompletionsUrl(config.apiBaseUrl);
+}
+
+async function postModelWithFetch(config, endpoint, requestBody, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(modelEndpointUrl(config, endpoint), {
+      method: 'POST',
+      headers: {
+        Accept: requestBody.stream ? 'text/event-stream' : 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify(requestBody),
+      signal: controller.signal,
+    });
+    return await parseModelResponse(response.status, response.ok, await response.text());
+  } catch (error) {
+    if (error.httpStatus) throw error;
+    error.transport = 'fetch';
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function postModelWithCurl(config, endpoint, requestBody, timeoutMs) {
+  try {
+    const { stdout } = await execFileAsync('curl', [
+      '-sS',
+      '--max-time', String(Math.max(1, Math.ceil(timeoutMs / 1000))),
+      '-X', 'POST', modelEndpointUrl(config, endpoint),
+      '-H', `Accept: ${requestBody.stream ? 'text/event-stream' : 'application/json'}`,
+      '-H', 'Content-Type: application/json',
+      '-H', `Authorization: Bearer ${config.apiKey}`,
+      '--data', JSON.stringify(requestBody),
+      '-w', '\n%{http_code}',
+    ], { maxBuffer: 1024 * 1024 });
+    const marker = stdout.lastIndexOf('\n');
+    const status = Number(stdout.slice(marker + 1)) || 0;
+    const body = marker >= 0 ? stdout.slice(0, marker) : stdout;
+    return await parseModelResponse(status, status >= 200 && status < 300, body);
+  } catch (error) {
+    error.transport = 'curl';
+    throw error;
+  }
+}
+
+async function parseModelResponse(status, ok, text) {
+  let data = {};
+  try {
+    data = parseModelResponseBody(text);
+  } catch (error) {
+    if (ok) throw new Error(`大模型 API 返回了非 JSON/SSE 内容：${String(text || '').slice(0, 180)}`);
+    data = { message: String(text || '').slice(0, 180) };
+  }
+  if (!ok) {
+    const detail = data.error?.message || data.message || `HTTP ${status}`;
+    const error = new Error(`大模型 API 请求失败：${detail}`);
+    error.httpStatus = status;
+    throw error;
+  }
+  return data;
+}
+
+function parseModelResponseBody(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return {};
+  if (/^data:/m.test(raw)) return parseSseChatCompletion(raw);
+  return JSON.parse(raw);
+}
+
+function parseSseChatCompletion(raw) {
+  let content = '';
+  let finishReason = '';
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    const event = JSON.parse(payload);
+    const choice = event.choices?.[0] || {};
+    const delta = choice.delta || {};
+    if (typeof delta.content === 'string') content += delta.content;
+    if (typeof choice.message?.content === 'string') content += choice.message.content;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+  }
+  if (!content.trim()) throw new Error('流式大模型响应没有返回 content。');
+  return { choices: [{ message: { content }, finish_reason: finishReason || 'stop' }] };
+}
+
+function isRetryableModelHttpError(error) {
+  return error.httpStatus === 400 && /response_format|json_object|schema|max_tokens|temperature|stream/i.test(error.message || '');
+}
+
+function describeModelError(error) {
+  if (error.name === 'AbortError') return 'timeout';
+  if (error.httpStatus) return error.message;
+  const cause = error.cause || {};
+  return [cause.code, cause.message || error.stderr || error.message].filter(Boolean).join(' / ') || 'request failed';
+}
+
+function formatModelFetchError(failures, config) {
+  const detail = Array.isArray(failures) ? failures.join('；') : describeModelError(failures);
+  return `无法连接大模型 API。基础地址：${config.apiBaseUrl}；已尝试 ${chatCompletionsUrl(config.apiBaseUrl)} 的最小流式/非流式请求，并尝试 OpenAI Responses 标准接口 ${responsesUrl(config.apiBaseUrl)}，仍失败。底层错误：${detail}。如果看到 other side closed / Empty reply，表示对端主动断开，不是 30 秒超时。`;
+}
+
+async function buildModelEndpointHint(config) {
+  const modelsUrl = modelListUrl(config.apiBaseUrl);
+  try {
+    const { stdout } = await execFileAsync('curl', [
+      '-sS',
+      '--max-time', '8',
+      '-H', 'Accept: application/json',
+      '-H', `Authorization: Bearer ${config.apiKey}`,
+      '-w', '\n%{http_code}',
+      modelsUrl,
+    ], { maxBuffer: 1024 * 1024 });
+    const marker = stdout.lastIndexOf('\n');
+    const status = Number(stdout.slice(marker + 1)) || 0;
+    const body = marker >= 0 ? stdout.slice(0, marker) : stdout;
+    if (status < 200 || status >= 300) return ` /v1/models 返回 HTTP ${status}：${body.slice(0, 180)}`;
+    const data = JSON.parse(body);
+    const ids = Array.isArray(data.data) ? data.data.map((item) => item.id).filter(Boolean) : [];
+    if (ids.length && !ids.includes(config.model)) {
+      return ` /v1/models 可访问，但当前模型名 ${config.model} 不在返回列表中；可用模型示例：${ids.slice(0, 12).join(', ')}。`;
+    }
+    return ' /v1/models 可访问，Key 基本有效；若 Chat 与 Responses 都失败，请检查该模型渠道是否支持当前模型名，或是否需要在 New API 后台给该 Key/渠道开启对应模型。';
+  } catch (error) {
+    return ` 同时探测 /v1/models 失败：${describeModelError(error)}。`;
+  }
+}
+
+function modelListUrl(apiBaseUrl) {
+  return `${String(apiBaseUrl || '').replace(/\/+$/, '')}/models`;
+}
+
+function extractModelText(data) {
+  if (typeof data.output_text === 'string') return data.output_text;
+  if (typeof data.content === 'string') return data.content;
+  if (Array.isArray(data.output)) {
+    const text = data.output.flatMap((item) => item.content || [])
+      .map((part) => part.text || part.content || '')
+      .join('\n')
+      .trim();
+    if (text) return text;
+  }
+  const messageContent = data.choices?.[0]?.message?.content;
+  if (typeof messageContent === 'string') return messageContent;
+  if (Array.isArray(messageContent)) {
+    return messageContent.map((part) => part.text || part.content || '').join('\n').trim();
+  }
+  return '';
+}
+
+function parseStrategyJson(text) {
+  const raw = String(text || '').trim();
+  if (!raw) throw new Error('大模型没有返回内容。');
+  try { return JSON.parse(raw); } catch {}
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    try { return JSON.parse(fenced[1]); } catch {}
+  }
+  const match = raw.match(/\{[\s\S]*\}/);
+  if (!match) throw new Error(`大模型未返回可解析的策略 JSON：${raw.slice(0, 180)}`);
+  try { return JSON.parse(match[0]); } catch (error) {
+    throw new Error(`大模型返回的策略 JSON 格式错误：${error.message}`);
+  }
+}
+
+function normalizeExternalStrategy(strategy, rawText = '', model = '') {
+  const parsed = strategy && typeof strategy === 'object' ? strategy : parseStrategyJson(rawText);
+  const raw = rawText || JSON.stringify(parsed);
+  const config = requireGeneratedConfig(parsed.config || parsed, raw);
+  return {
+    name: parsed.name || 'Browser Generated BTC/USDT Strategy',
+    summary: parsed.summary || '浏览器直连大模型生成可执行策略参数。',
+    rationale: Array.isArray(parsed.rationale) ? parsed.rationale : [],
+    config,
+    raw,
+    model,
+    source: 'browser_direct',
+  };
+}
+
+function requireGeneratedConfig(config, rawText = '') {
+  if (!config || typeof config !== 'object') {
+    throw new Error(`大模型没有返回 config，已停止回测，避免套用旧默认策略。${rawText ? ` 原始输出：${rawText.slice(0, 180)}` : ''}`);
+  }
+  const required = ['fastWindow', 'slowWindow', 'rsiWindow', 'rsiCeiling', 'feeBps', 'slippageBps', 'positionSizing'];
+  const missing = required.filter((key) => config[key] === undefined || config[key] === null || config[key] === '');
+  if (missing.length) {
+    throw new Error(`大模型返回的策略缺少必要参数：${missing.join(', ')}。已停止回测，避免套用旧默认策略。`);
+  }
+  return config;
+}
+
 function buildDigest(body) {
   const metrics = body.metrics || body || {};
   const modelNote = modelConfig.connected
@@ -287,7 +880,7 @@ function buildDigest(body) {
       '结论仅描述历史样本表现，不构成买卖建议。',
       modelNote,
     ],
-    evidence: ['PostgreSQL public.market_daily', 'Backtest assumptions: close-price fill, fee/slippage deduction', 'Compliance mode: research_only'],
+    evidence: ['PostgreSQL public.market_data_imports', 'Backtest assumptions: close-price fill, fee/slippage deduction', 'Compliance mode: research_only'],
   };
 }
 
@@ -311,7 +904,10 @@ async function serveStatic(urlPath, res) {
     res.end('Not found');
     return;
   }
-  const type = filePath.endsWith('.html') ? 'text/html; charset=utf-8' : 'application/octet-stream';
+  const type = filePath.endsWith('.html') ? 'text/html; charset=utf-8'
+    : filePath.endsWith('.css') ? 'text/css; charset=utf-8'
+    : filePath.endsWith('.js') ? 'application/javascript; charset=utf-8'
+    : 'application/octet-stream';
   res.writeHead(200, { 'content-type': type });
   res.end(await readFile(filePath));
 }

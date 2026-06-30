@@ -1,146 +1,103 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BTC/USDT 回测工作台</title>
-    <link rel="stylesheet" href="/styles.css" />
-  </head>
-  <body>
-    <main class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark">BT</span>
-          <div>
-            <strong>BTC/USDT 回测设计</strong>
-            <small>Database driven strategy workspace</small>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Strategy Pixel Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main>
+    <div class="shell" id="shell">
+      <aside class="nav-panel">
+        <button class="secondary nav-toggle" id="navToggle" type="button">Nav</button>
+        <h1>Strategy<br/>Console</h1>
+        <p class="lead">通过聊天让自定义大模型生成 BTC/USDT 策略，再调用数据库行情完成研究回测。</p>
+        <p class="status"><span id="statusDot" class="dot"></span><span id="statusText">idle</span></p>
+
+        <label>Data Source</label>
+        <div class="kv"><span>Table</span><strong>market_data_imports</strong></div>
+        <div class="kv"><span>Symbol</span><strong>BTC/USDT</strong></div>
+        <div class="kv"><span>Range</span><strong id="dataRange">loading</strong></div>
+        <div class="kv"><span>Last Close</span><strong id="lastPrice">-</strong></div>
+
+        <div class="section-toggle-row">
+          <label>策略记录</label>
+          <button class="secondary mini-toggle" id="newStrategyButton" type="button">New</button>
+        </div>
+        <div id="strategyRecords" class="strategy-records"><p class="empty">暂无策略。</p></div>
+
+        <div class="section-toggle-row">
+          <label>Run State</label>
+          <button class="secondary mini-toggle" id="clearButton" type="button">Clear</button>
+        </div>
+        <div class="run-mini">
+          <div><span>Strategy</span><strong id="strategyName">waiting</strong></div>
+          <div><span>Return</span><strong id="strategyReturn">-</strong></div>
+          <div><span>Trades</span><strong id="tradeCount">-</strong></div>
+        </div>
+        <div class="spacer"></div>
+        <button class="secondary theme-toggle" id="themeButton" type="button">Dark Mode</button>
+      </aside>
+
+      <section class="panel chat">
+        <div id="messages" class="messages">
+          <div class="message assistant">
+            <b>assistant</b>
+            <div class="message-body">描述你想要的策略。我会先调用右侧配置的自定义 API/key 生成策略，再用数据库中的 BTC/USDT 数据回测。当前支持均线交叉 + RSI 风控参数。</div>
           </div>
         </div>
-        <nav class="tabs" aria-label="工作台导航">
-          <button class="active">回测设计</button>
-          <button>行情数据</button>
-          <button>策略报告</button>
-          <button>AI 助手</button>
-        </nav>
-        <div class="top-actions">
-          <button type="button" class="ghost">导出报告</button>
-          <button type="button" id="runBacktestTop" class="blue">运行回测</button>
-        </div>
-      </header>
+        <form class="composer" id="strategyChat">
+          <label>Strategy Request</label>
+          <textarea id="agentInput" name="prompt" placeholder="例如：用 20 日均线上穿 60 日均线买入，RSI 超过 80 或跌破慢均线卖出，满仓，手续费 8bps，滑点 5bps。"></textarea>
+          <div class="send-row">
+            <div id="runner" class="runner"><span class="runner-dots" aria-label="running"></span><span id="runnerLabel" class="runner-label"></span></div>
+            <button class="hot" type="submit">Generate</button>
+          </div>
+        </form>
+      </section>
 
-      <section class="workspace">
-        <aside class="left-panel">
-          <section class="panel">
-            <div class="panel-head">
-              <div><h2>数据源</h2><p>PostgreSQL · Binance Spot</p></div>
-              <span class="status-dot" aria-label="connected"></span>
-            </div>
-            <div class="panel-body">
-              <div class="asset-card">
-                <div><span>交易对</span><strong>BTC/USDT</strong></div>
-                <em>已连接</em>
-              </div>
-              <label>数据区间<input id="dataRange" readonly value="加载中" /></label>
-              <div class="form-grid two">
-                <label>市场<select><option>Spot</option></select></label>
-                <label>周期<select><option>1D</option><option>4H</option></select></label>
-              </div>
-              <div class="price-card"><span>最新收盘价</span><strong id="lastPrice">-</strong></div>
-            </div>
-          </section>
-
-          <form id="strategyForm" class="panel">
-            <div class="panel-head"><div><h2>回测参数</h2><p>MA crossover + RSI filter</p></div></div>
-            <div class="panel-body">
-              <div class="form-grid two">
-                <label>开始日期<input name="startDate" type="date" value="2025-01-15" /></label>
-                <label>结束日期<input name="endDate" type="date" value="2025-08-28" /></label>
-              </div>
-              <div class="form-grid two">
-                <label>初始资金<input name="initialCapital" type="number" value="10000" min="1000" /></label>
-                <label>仓位比例<input name="positionSizing" type="number" value="1" min="0.1" max="1" step="0.1" /></label>
-              </div>
-              <div class="form-grid two">
-                <label>快均线<input name="fastWindow" type="number" value="12" min="2" /></label>
-                <label>慢均线<input name="slowWindow" type="number" value="48" min="3" /></label>
-              </div>
-              <div class="form-grid two">
-                <label>RSI 周期<input name="rsiWindow" type="number" value="14" min="3" /></label>
-                <label>RSI 上限<input name="rsiCeiling" type="number" value="72" min="45" max="95" /></label>
-              </div>
-              <div class="form-grid two">
-                <label>手续费 bps<input name="feeBps" type="number" value="8" min="0" /></label>
-                <label>滑点 bps<input name="slippageBps" type="number" value="5" min="0" /></label>
-              </div>
-            </div>
-            <div class="action-row">
-              <button id="runBacktest" class="primary" type="button">运行回测</button>
-              <button type="button">保存方案</button>
+      <section class="right-rail">
+        <button class="secondary right-toggle" id="rightToggle" type="button">API</button>
+        <div class="env-card">
+          <h2>模型接入</h2>
+          <form id="modelForm">
+            <label>API 地址</label>
+            <input name="apiBaseUrl" placeholder="http://10.10.77.66/v1" value="https://api.openai.com/v1" />
+            <label>API Key</label>
+            <input name="apiKey" type="password" placeholder="sk-..." />
+            <label>模型名</label>
+            <input name="model" value="gpt-4.1-mini" />
+            <div class="button-row">
+              <button class="secondary" type="submit">Test</button>
+              <button class="secondary" id="useModelApi" type="button">Use</button>
             </div>
           </form>
-        </aside>
-
-        <section class="main-panel">
-          <section class="metric-strip">
-            <div class="quote-cell"><h1>BTC/USDT</h1><p>真实数据库行情 · 策略净值同屏对照</p></div>
-            <div class="metric"><span>24h 变化</span><strong id="return24h">-</strong></div>
-            <div class="metric"><span>区间收益</span><strong id="returnTotal">-</strong></div>
-            <div class="metric"><span>30D 年化波动</span><strong id="volatility">-</strong></div>
-            <div class="metric"><span>最大回撤</span><strong id="marketDrawdown">-</strong></div>
-          </section>
-
-          <section class="chart-panel">
-            <div class="panel-head">
-              <div><h2>策略回放图</h2><p>收盘价、策略权益曲线、买卖点共同展示</p></div>
-              <div class="chart-tabs"><span class="active">权益曲线</span><span>交易信号</span><span>成本影响</span></div>
+          <div class="env-row"><span>状态</span><span class="env-muted" id="modelStatus">未连接</span></div>
+          <div class="env-row"><span>数据</span><span class="env-muted" id="sourceStatus">market_data_imports</span></div>
+          <details open>
+            <summary>Generated Strategy</summary>
+            <pre id="strategyPreview">等待聊天生成策略。</pre>
+          </details>
+          <details open>
+            <summary>Backtest Chart</summary>
+            <div class="chart-box">
+              <canvas id="backtestChart" width="720" height="260" aria-label="Backtest equity chart"></canvas>
+              <div class="chart-caption" id="chartCaption">等待策略生成后绘制净值曲线。</div>
             </div>
-            <div class="chart-wrap">
-              <div class="legend"><span><i class="gold"></i>Close</span><span><i class="green"></i>Strategy</span><span>Dots: trades</span></div>
-              <canvas id="chart" width="1100" height="420"></canvas>
-            </div>
-          </section>
-
-          <section class="result-panel">
-            <div class="result-summary">
-              <div class="panel-head compact"><div><h2>回测结果</h2><p id="runState">尚未运行</p></div></div>
-              <div class="result-grid">
-                <div><span>最终净值</span><strong id="finalValue">-</strong></div>
-                <div><span>策略收益</span><strong id="strategyReturn">-</strong></div>
-                <div><span>买入持有</span><strong id="buyHoldReturn">-</strong></div>
-                <div><span>最大回撤</span><strong id="strategyDrawdown">-</strong></div>
-                <div><span>交易次数</span><strong id="trades">-</strong></div>
-                <div><span>样本量</span><strong id="sampleSize">-</strong></div>
-              </div>
-            </div>
-            <div class="trades"><h3>最近交易</h3><ul id="tradeList"></ul></div>
-          </section>
-        </section>
-
-        <aside class="right-panel">
-          <section class="panel">
-            <div class="panel-head compact"><div><h2>大模型 API</h2><p id="modelStatus">未连接</p></div></div>
-            <form id="modelForm" class="panel-body">
-              <label>API 地址<input name="apiBaseUrl" placeholder="https://api.example.com/v1/chat/completions" /></label>
-              <label>API Key<input name="apiKey" type="password" placeholder="sk-..." /></label>
-              <label>模型名<input name="model" value="gpt-4.1-mini" /></label>
-              <button class="primary full" type="submit">保存并校验</button>
-            </form>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head compact"><div><h2>AI 研究摘要</h2><p>基于最近一次回测生成</p></div><button id="generateDigest" type="button">生成</button></div>
-            <div id="digest" class="digest"><p>运行回测后可生成带数据依据的研究摘要。</p></div>
-          </section>
-
-          <section class="panel">
-            <div class="panel-head compact"><div><h2>Playbook JSON</h2><p>crypto v0.1</p></div></div>
+          </details>
+          <details open>
+            <summary>Backtest Result</summary>
+            <pre id="backtestPreview">等待策略生成后自动回测。</pre>
+          </details>
+          <details>
+            <summary>Playbook JSON</summary>
             <pre id="playbookPreview">{}</pre>
-          </section>
-
-          <section class="panel guardrails"><h2>边界</h2><p>仅用于研究与假设回测，不提供个性化买卖建议，不执行真实交易。AI 输出必须展示数据依据、假设和限制。</p></section>
-        </aside>
+          </details>
+        </div>
       </section>
-    </main>
-    <script src="/app.js"></script>
-  </body>
+    </div>
+  </main>
+  <script src="/app.js"></script>
+</body>
 </html>

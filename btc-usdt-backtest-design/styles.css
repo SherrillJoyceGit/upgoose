@@ -27,9 +27,15 @@ body.dark {
   --soft-line:rgba(242,242,236,.18);
 }
 * { box-sizing:border-box; }
+[hidden] { display:none !important; }
 body { margin:0; font-family:"Departure Mono","Pixel Operator","Courier New",monospace; color:var(--ink); background:var(--bg); letter-spacing:0; }
 body::before { content:""; position:fixed; inset:0; pointer-events:none; background:linear-gradient(var(--shade) 1px, transparent 1px), linear-gradient(90deg, var(--shade) 1px, transparent 1px); background-size:18px 18px; }
 main { height:100vh; padding:8px; }
+.auth-screen { position:fixed; inset:0; display:grid; place-items:center; padding:18px; background:var(--bg); z-index:20; }
+.auth-box { width:min(420px,100%); border:2px solid var(--line); background:var(--panel); }
+.auth-box h1 { font-size:18px; }
+.auth-box button.hot { width:100%; border-width:1px 0 0; }
+.auth-status { min-height:38px; margin:0; padding:12px 14px; border-top:1px solid var(--line); color:var(--muted); font-size:12px; }
 .shell { display:grid; grid-template-columns:clamp(230px,18vw,310px) minmax(0,1fr) clamp(270px,22vw,380px); height:calc(100vh - 16px); border:2px solid var(--line); background:var(--panel); }
 .shell.nav-closed { grid-template-columns:48px minmax(0,1fr) clamp(270px,22vw,380px); }
 .shell.right-closed { grid-template-columns:clamp(230px,18vw,310px) minmax(0,1fr) 48px; }
@@ -43,6 +49,8 @@ h1, h2 { margin:0; padding:12px 14px; border-bottom:2px solid var(--line); font-
 h2 { font-size:14px; }
 .lead { color:var(--muted); font-size:13px; line-height:1.45; margin:0; padding:14px; border-bottom:1px solid var(--line); }
 .status { display:flex; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); color:var(--muted); background:var(--card); font-size:12px; margin:0; }
+.user-bar { display:grid; grid-template-columns:minmax(0,1fr) 94px; border-bottom:1px solid var(--line); background:var(--card); }
+.user-bar span { min-width:0; padding:10px 14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--muted); font-size:12px; }
 .dot { width:10px; height:10px; background:var(--bad); border:1px solid var(--line); }
 .dot.on { background:var(--ok); }
 label { display:block; color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.08em; margin:0; padding:10px 14px 6px; border-top:1px solid var(--line); }

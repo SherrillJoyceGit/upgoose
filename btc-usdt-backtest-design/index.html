@@ -7,13 +7,28 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <div class="auth-screen" id="authScreen" hidden>
+    <form class="auth-box" id="loginForm">
+      <h1>Strategy<br/>Console</h1>
+      <label>Username</label>
+      <input name="username" autocomplete="username" />
+      <label>Password</label>
+      <input name="password" type="password" autocomplete="current-password" />
+      <button class="hot" type="submit">Login</button>
+      <p class="auth-status" id="authStatus">请输入测试账号。</p>
+    </form>
+  </div>
   <main>
-    <div class="shell" id="shell">
+    <div class="shell" id="shell" hidden>
       <aside class="nav-panel">
         <button class="secondary nav-toggle" id="navToggle" type="button">Nav</button>
         <h1>Strategy<br/>Console</h1>
         <p class="lead">通过聊天让自定义大模型生成 BTC/USDT 策略，再调用数据库行情完成研究回测。</p>
         <p class="status"><span id="statusDot" class="dot"></span><span id="statusText">idle</span></p>
+        <div class="user-bar">
+          <span id="currentUserName">not signed in</span>
+          <button class="secondary mini-toggle" id="logoutButton" type="button">Logout</button>
+        </div>
 
         <label>Data Source</label>
         <div class="kv"><span>Table</span><strong>market_data_imports</strong></div>

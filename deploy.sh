@@ -117,10 +117,6 @@ sleep 3
 systemctl is-active "$SERVICE_NAME" >/dev/null
 ss -ltnp "sport = :$PORT" | tail -n +2 | grep -q .
 curl -fsS --max-time 10 'http://127.0.0.1/api/health' >/dev/null
-MANIFEST_JSON=$(curl -fsS --max-time 10 'http://127.0.0.1/api/upgoose/manifest')
-printf '%s' "$MANIFEST_JSON" | grep -q '"ok":true'
-printf '%s' "$MANIFEST_JSON" | grep -q '"manifest":'
-printf '%s' "$MANIFEST_JSON" | grep -q '"mcp":'
 REMOTE_RESTART
 
 log "deployment complete: $REMOTE:$PORT"

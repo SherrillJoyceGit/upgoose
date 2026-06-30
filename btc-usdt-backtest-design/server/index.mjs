@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
+import { createAuth } from './auth.mjs';
 import {
   buildFallbackBacktestAdvice,
   buildUpgooseBacktestAdvicePrompt,
@@ -42,36 +43,57 @@ let modelConfig = {
 };
 
 await ensureAppSchema();
+const auth = createAuth({ psqlRows, psqlExec, sqlLiteral, jsonLiteral, readJson });
+await auth.ensureAuthSchema();
 
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host}`);
-    const currentUser = getCurrentUser(req);
 
     if (url.pathname === '/api/health') {
       const db = await getDbHealth();
       return sendJson(res, { ok: true, service: 'btc-usdt-backtest-terminal', db });
     }
 
+    if (url.pathname === '/api/auth/login' && req.method === 'POST') {
+      return auth.login(req, res, sendJson);
+    }
+
+    if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
+      return auth.logout(res, sendJson);
+    }
+
+    const currentUser = url.pathname.startsWith('/api/')
+      ? await auth.requireUser(req)
+      : null;
+
+    if (url.pathname === '/api/auth/me' && req.method === 'GET') {
+      return sendJson(res, { ok: true, user: currentUser });
+    }
+
     if (url.pathname === '/api/market/btcusdt') {
+      await auth.requirePermission(currentUser, 'market.read');
       const candles = await loadBtcUsdtDaily();
       const subscriptionRefresh = await refreshSubscribedStrategies(candles);
       return sendJson(res, { ...buildMarketSnapshot(candles), subscriptionRefresh });
     }
 
     if (url.pathname === '/api/backtests' && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'backtest.run');
       const body = await readJson(req);
       const candles = await loadBtcUsdtDaily();
       return sendJson(res, runBacktest(candles, normalizeBacktestRequest(body, candles)));
     }
 
     if (url.pathname === '/api/upgoose/manifest' && req.method === 'GET') {
+      await auth.requirePermission(currentUser, 'upgoose.manifest.read');
       const candles = await loadBtcUsdtDaily();
       const manifest = buildUpgooseDataManifest(candles);
       return sendJson(res, { ok: true, manifest, mcp: buildUpgooseMcpContract(manifest) });
     }
 
     if (url.pathname === '/api/upgoose/validate' && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'upgoose.manifest.read');
       const body = await readJson(req);
       const candles = await loadBtcUsdtDaily();
       const manifest = buildUpgooseDataManifest(candles);
@@ -83,11 +105,13 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/ai/config' && req.method === 'GET') {
+      await auth.requirePermission(currentUser, 'ai.config.read');
       const { apiKey, ...safeConfig } = modelConfig;
       return sendJson(res, safeConfig);
     }
 
     if (url.pathname === '/api/ai/config' && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'ai.config.write');
       const body = await readJson(req);
       const apiBaseUrl = normalizeModelApiBaseUrl(body.apiBaseUrl || 'https://api.openai.com/v1');
       const apiKey = String(body.apiKey || modelConfig.apiKey || '').trim();
@@ -113,6 +137,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/ai/strategy' && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'ai.strategy.generate');
       const body = await readJson(req);
       const session = await ensureStrategySession(body.sessionId, body.prompt || '', currentUser);
       await saveSessionMessage(session.sessionId, 'user', body.prompt || '');
@@ -139,6 +164,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/ai/strategy/direct' && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'ai.strategy.generate');
       const body = await readJson(req);
       const session = await ensureStrategySession(body.sessionId, body.prompt || '', currentUser);
       try {
@@ -162,10 +188,12 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/sessions' && req.method === 'GET') {
+      await auth.requirePermission(currentUser, 'strategy.session.read');
       return sendJson(res, { ok: true, sessions: await listStrategySessions(currentUser) });
     }
 
     if (url.pathname.startsWith('/api/sessions/') && req.method === 'GET') {
+      await auth.requirePermission(currentUser, 'strategy.session.read');
       const sessionId = decodeURIComponent(url.pathname.replace('/api/sessions/', ''));
       const detail = await loadStrategySession(sessionId, currentUser);
       if (!detail.session) return sendJson(res, { ok: false, error: '策略记录不存在' }, 404);
@@ -173,6 +201,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname.startsWith('/api/sessions/') && req.method === 'DELETE') {
+      await auth.requirePermission(currentUser, 'strategy.session.delete');
       const sessionId = decodeURIComponent(url.pathname.replace('/api/sessions/', ''));
       await deleteStrategySession(sessionId, currentUser);
       return sendJson(res, { ok: true });
@@ -180,6 +209,7 @@ const server = createServer(async (req, res) => {
 
     const publishMatch = url.pathname.match(/^\/api\/strategy-runs\/([^/]+)\/publish$/);
     if (publishMatch && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'strategy.publish');
       const body = await readJson(req);
       const strategy = await publishStrategyRun(decodeURIComponent(publishMatch[1]), body, currentUser);
       return sendJson(res, { ok: true, strategy });
@@ -187,12 +217,14 @@ const server = createServer(async (req, res) => {
 
     const unpublishMatch = url.pathname.match(/^\/api\/strategies\/([^/]+)\/unpublish$/);
     if (unpublishMatch && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'strategy.publish');
       const strategy = await unpublishStrategy(decodeURIComponent(unpublishMatch[1]), currentUser);
       return sendJson(res, { ok: true, strategy });
     }
 
     const strategyPatchMatch = url.pathname.match(/^\/api\/strategies\/([^/]+)$/);
     if (strategyPatchMatch && req.method === 'PATCH') {
+      await auth.requirePermission(currentUser, 'strategy.update');
       const body = await readJson(req);
       const strategy = await updateStrategyMetadata(decodeURIComponent(strategyPatchMatch[1]), body, currentUser);
       return sendJson(res, { ok: true, strategy });
@@ -204,14 +236,23 @@ const server = createServer(async (req, res) => {
 
     const subscribeMatch = url.pathname.match(/^\/api\/marketplace\/strategies\/([^/]+)\/subscribe$/);
     if (subscribeMatch && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'strategy.subscribe');
       const candles = await loadBtcUsdtDaily();
       const subscription = await subscribeToStrategy(decodeURIComponent(subscribeMatch[1]), currentUser, candles);
       return sendJson(res, { ok: true, subscription });
     }
 
     if (subscribeMatch && req.method === 'DELETE') {
+      await auth.requirePermission(currentUser, 'strategy.subscribe');
       const subscription = await unsubscribeFromStrategy(decodeURIComponent(subscribeMatch[1]), currentUser);
       return sendJson(res, { ok: true, subscription });
+    }
+
+    const forkMatch = url.pathname.match(/^\/api\/marketplace\/strategies\/([^/]+)\/fork$/);
+    if (forkMatch && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'strategy.fork');
+      const strategy = await forkMarketplaceStrategy(decodeURIComponent(forkMatch[1]), currentUser);
+      return sendJson(res, { ok: true, strategy });
     }
 
     if (url.pathname === '/api/subscriptions' && req.method === 'GET') {
@@ -219,6 +260,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/subscriptions/refresh' && req.method === 'POST') {
+      await auth.requirePermission(currentUser, 'strategy.subscribe');
       const candles = await loadBtcUsdtDaily();
       const result = await refreshSubscribedStrategies(candles, { force: true, user: currentUser });
       return sendJson(res, { ok: true, ...result });
@@ -238,7 +280,9 @@ const server = createServer(async (req, res) => {
 
     return serveStatic(url.pathname, res);
   } catch (error) {
-    return sendJson(res, { ok: false, error: error.message || 'Internal error' }, 500);
+    const body = { ok: false, error: error.message || 'Internal error' };
+    if (error.permission) body.permission = error.permission;
+    return sendJson(res, body, error.status || 500);
   }
 });
 
@@ -421,11 +465,13 @@ async function ensureAppSchema() {
     alter table public.strategies add column if not exists cache_market_as_of text;
     alter table public.strategies add column if not exists cache_calculated_at timestamptz;
     alter table public.strategies add column if not exists cache_error text;
+    alter table public.strategies add column if not exists derived_from_strategy_id text references public.strategies(strategy_id) on delete set null;
 
     create index if not exists idx_strategy_subscriptions_user_updated on public.strategy_subscriptions(user_id, updated_at desc);
     create index if not exists idx_strategy_subscriptions_strategy on public.strategy_subscriptions(strategy_id, status);
     create index if not exists idx_strategy_subscription_results_subscription_created on public.strategy_subscription_results(subscription_id, created_at desc);
     create index if not exists idx_strategies_cache_import on public.strategies(visibility, cache_market_import_id);
+    create index if not exists idx_strategies_derived_from on public.strategies(derived_from_strategy_id);
 
     insert into public.app_users (user_id, display_name, auth_provider, external_subject)
     values ('anonymous', 'Anonymous User', 'anonymous', 'anonymous')
@@ -433,11 +479,7 @@ async function ensureAppSchema() {
   `);
 }
 
-function getCurrentUser(_req) {
-  return { userId: 'anonymous', displayName: 'Anonymous User' };
-}
-
-async function ensureStrategySession(sessionId, prompt, user = getCurrentUser()) {
+async function ensureStrategySession(sessionId, prompt, user) {
   const safeSessionId = String(sessionId || '').trim() || `session-${randomUUID()}`;
   const title = deriveSessionTitle(prompt);
   await psqlExec(`
@@ -469,11 +511,11 @@ async function saveStrategyRun(sessionId, prompt, strategy, backtest) {
   return { runId };
 }
 
-async function deleteStrategySession(sessionId, user = getCurrentUser()) {
+async function deleteStrategySession(sessionId, user) {
   await psqlExec(`delete from public.strategy_sessions where user_id = ${sqlLiteral(user.userId)} and session_id = ${sqlLiteral(sessionId)};`);
 }
 
-async function listStrategySessions(user = getCurrentUser()) {
+async function listStrategySessions(user) {
   return psqlRows(`
     select s.session_id, s.title, s.status, s.symbol, s.model, s.api_base_url,
       s.created_at::text, s.updated_at::text,
@@ -493,7 +535,7 @@ async function listStrategySessions(user = getCurrentUser()) {
   `);
 }
 
-async function loadStrategySession(sessionId, user = getCurrentUser()) {
+async function loadStrategySession(sessionId, user) {
   const sessions = await psqlRows(`
     select session_id, title, status, symbol, model, api_base_url, created_at::text, updated_at::text
     from public.strategy_sessions
@@ -529,7 +571,7 @@ async function loadStrategySession(sessionId, user = getCurrentUser()) {
   };
 }
 
-async function publishStrategyRun(runId, body = {}, user = getCurrentUser()) {
+async function publishStrategyRun(runId, body = {}, user) {
   const rows = await psqlRows(`
     select r.run_id, r.session_id, r.user_prompt, r.strategy::text as strategy, r.backtest::text as backtest,
       s.user_id, s.title as session_title
@@ -565,6 +607,7 @@ async function publishStrategyRun(runId, body = {}, user = getCurrentUser()) {
       visibility = 'public',
       title = excluded.title,
       description = excluded.description,
+      derived_from_strategy_id = excluded.derived_from_strategy_id,
       strategy = excluded.strategy,
       backtest = excluded.backtest,
       upgoose_report = excluded.upgoose_report,
@@ -579,7 +622,7 @@ async function publishStrategyRun(runId, body = {}, user = getCurrentUser()) {
   return published;
 }
 
-async function unpublishStrategy(strategyId, user = getCurrentUser()) {
+async function unpublishStrategy(strategyId, user) {
   await psqlExec(`
     update public.strategies
     set visibility = 'private', updated_at = now()
@@ -590,7 +633,7 @@ async function unpublishStrategy(strategyId, user = getCurrentUser()) {
   return strategy;
 }
 
-async function updateStrategyMetadata(strategyId, body = {}, user = getCurrentUser()) {
+async function updateStrategyMetadata(strategyId, body = {}, user) {
   await psqlExec(`
     update public.strategies
     set title = coalesce(${sqlLiteral(String(body.title || '').trim() || null)}, title),
@@ -603,9 +646,30 @@ async function updateStrategyMetadata(strategyId, body = {}, user = getCurrentUs
   return strategy;
 }
 
-async function listMarketplaceStrategies(user = getCurrentUser()) {
+async function forkMarketplaceStrategy(strategyId, user) {
+  const strategy = await loadMarketplaceStrategy(strategyId, user);
+  if (!strategy || strategy.visibility !== 'public') throw new Error('只能基于公开策略创建自己的策略。');
+  const forkId = `strategy-${randomUUID()}`;
+  const title = `Fork: ${String(strategy.title || 'Untitled Strategy').replace(/^Fork:\s*/i, '')}`.slice(0, 120);
+  await psqlExec(`
+    insert into public.strategies (
+      strategy_id, owner_user_id, source_session_id, source_run_id, derived_from_strategy_id,
+      visibility, title, description, symbol, engine, strategy, backtest, upgoose_report, playbook, metrics, updated_at
+    ) values (
+      ${sqlLiteral(forkId)}, ${sqlLiteral(user.userId)}, null, null, ${sqlLiteral(strategy.strategy_id)},
+      'private', ${sqlLiteral(title)}, ${sqlLiteral(strategy.description || '')}, ${sqlLiteral(strategy.symbol || 'BTC/USDT')},
+      ${sqlLiteral(strategy.engine || '')}, ${jsonLiteral(strategy.strategy)}, ${jsonLiteral(strategy.backtest)},
+      ${jsonLiteral(strategy.upgoose_report)}, ${jsonLiteral(strategy.playbook)}, ${jsonLiteral(strategy.metrics)}, now()
+    );
+  `);
+  const forked = await loadOwnedStrategy(forkId, user);
+  if (!forked) throw new Error('策略创建后读取失败。');
+  return forked;
+}
+
+async function listMarketplaceStrategies(user) {
   const rows = await psqlRows(`
-    select st.strategy_id, st.owner_user_id, st.title, st.description, st.symbol, st.engine, st.visibility,
+    select st.strategy_id, st.owner_user_id, st.derived_from_strategy_id, st.title, st.description, st.symbol, st.engine, st.visibility,
       st.metrics::text as metrics, st.cache_market_import_id, st.cache_market_as_of, st.cache_calculated_at::text, st.cache_error,
       st.published_at::text, st.updated_at::text,
       sub.subscription_id, sub.status as subscription_status,
@@ -619,9 +683,9 @@ async function listMarketplaceStrategies(user = getCurrentUser()) {
   return rows.map(formatStrategySummaryRow);
 }
 
-async function loadMarketplaceStrategy(strategyId, user = getCurrentUser()) {
+async function loadMarketplaceStrategy(strategyId, user) {
   const rows = await psqlRows(`
-    select st.strategy_id, st.owner_user_id, st.source_run_id, st.title, st.description, st.symbol, st.engine, st.visibility,
+    select st.strategy_id, st.owner_user_id, st.source_run_id, st.derived_from_strategy_id, st.title, st.description, st.symbol, st.engine, st.visibility,
       st.strategy::text as strategy, st.backtest::text as backtest, st.upgoose_report::text as upgoose_report,
       st.playbook::text as playbook, st.metrics::text as metrics, st.cache_market_import_id, st.cache_market_as_of,
       st.cache_calculated_at::text, st.cache_error, st.published_at::text, st.updated_at::text,
@@ -636,9 +700,9 @@ async function loadMarketplaceStrategy(strategyId, user = getCurrentUser()) {
   return rows[0] ? formatStrategyDetailRow(rows[0]) : null;
 }
 
-async function loadStrategyByRunId(runId, user = getCurrentUser()) {
+async function loadStrategyByRunId(runId, user) {
   const rows = await psqlRows(`
-    select strategy_id, owner_user_id, source_run_id, title, description, symbol, engine, visibility,
+    select strategy_id, owner_user_id, source_run_id, derived_from_strategy_id, title, description, symbol, engine, visibility,
       strategy::text as strategy, backtest::text as backtest, upgoose_report::text as upgoose_report,
       playbook::text as playbook, metrics::text as metrics, published_at::text, updated_at::text,
       true as is_owner
@@ -649,9 +713,9 @@ async function loadStrategyByRunId(runId, user = getCurrentUser()) {
   return rows[0] ? formatStrategyDetailRow(rows[0]) : null;
 }
 
-async function loadOwnedStrategy(strategyId, user = getCurrentUser()) {
+async function loadOwnedStrategy(strategyId, user) {
   const rows = await psqlRows(`
-    select strategy_id, owner_user_id, source_run_id, title, description, symbol, engine, visibility,
+    select strategy_id, owner_user_id, source_run_id, derived_from_strategy_id, title, description, symbol, engine, visibility,
       strategy::text as strategy, backtest::text as backtest, upgoose_report::text as upgoose_report,
       playbook::text as playbook, metrics::text as metrics, published_at::text, updated_at::text,
       true as is_owner
@@ -662,7 +726,7 @@ async function loadOwnedStrategy(strategyId, user = getCurrentUser()) {
   return rows[0] ? formatStrategyDetailRow(rows[0]) : null;
 }
 
-async function subscribeToStrategy(strategyId, user = getCurrentUser(), candles = null) {
+async function subscribeToStrategy(strategyId, user, candles = null) {
   const strategy = await loadMarketplaceStrategy(strategyId, user);
   if (!strategy || strategy.visibility !== 'public') throw new Error('只能订阅公开策略。');
   const subscriptionId = `sub-${randomUUID()}`;
@@ -676,7 +740,7 @@ async function subscribeToStrategy(strategyId, user = getCurrentUser(), candles 
   return { ...(subscriptions[0] || {}), refresh: refreshed };
 }
 
-async function unsubscribeFromStrategy(strategyId, user = getCurrentUser()) {
+async function unsubscribeFromStrategy(strategyId, user) {
   await psqlExec(`
     update public.strategy_subscriptions
     set status = 'paused', updated_at = now()
@@ -687,7 +751,7 @@ async function unsubscribeFromStrategy(strategyId, user = getCurrentUser()) {
   return subscriptions[0];
 }
 
-async function listUserSubscriptions(user = getCurrentUser(), strategyId = '') {
+async function listUserSubscriptions(user, strategyId = '') {
   const rows = await psqlRows(`
     select sub.subscription_id, sub.strategy_id, sub.status, sub.last_run_at::text, sub.last_market_import_id,
       st.title, st.description, st.symbol, st.engine, st.visibility, st.backtest::text as latest_backtest,

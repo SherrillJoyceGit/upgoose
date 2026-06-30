@@ -1,6 +1,7 @@
 # Local agent/runtime state
 .ai-bridge/
 output/
+.idea/
 
 # Environment and secrets
 .env

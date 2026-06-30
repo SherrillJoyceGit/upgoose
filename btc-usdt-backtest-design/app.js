@@ -9,9 +9,13 @@ const strategyRecords = document.getElementById('strategyRecords');
 const chartPanel = document.getElementById('chatChartPanel');
 const chartScroll = document.getElementById('chartScroll');
 const chartTooltip = document.getElementById('chartTooltip');
+const authScreen = document.getElementById('authScreen');
+const loginForm = document.getElementById('loginForm');
+const authStatus = document.getElementById('authStatus');
+const currentUserName = document.getElementById('currentUserName');
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
-let state = { market: null, strategy: null, backtest: null, upgooseManifest: null, upgooseMcp: null, upgooseReport: null, sessionId: loadSessionId() };
+let state = { user: null, market: null, strategy: null, backtest: null, upgooseManifest: null, upgooseMcp: null, upgooseReport: null, sessionId: loadSessionId() };
 let chartState = { backtest: null, points: [], tradePoints: [], hoverIndex: null };
 let pendingSince = 0;
 let runnerTimer = 0;
@@ -30,8 +34,24 @@ document.getElementById('backtestChart').addEventListener('pointermove', handleC
 document.getElementById('backtestChart').addEventListener('pointerleave', hideChartTooltip);
 chartScroll.addEventListener('scroll', hideChartTooltip);
 modelForm.addEventListener('submit', saveModelConfig);
+loginForm.addEventListener('submit', login);
+document.getElementById('logoutButton').addEventListener('click', logout);
 
 async function init() {
+  setStatus('checking auth', false);
+  try {
+    const response = await fetch('/api/auth/me');
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || '请先登录。');
+    state.user = data.user;
+    showApp();
+    await loadApp();
+  } catch {
+    showLogin();
+  }
+}
+
+async function loadApp() {
   setStatus('loading market', false);
   await loadMarket();
   await loadUpgooseManifest();
@@ -43,6 +63,61 @@ async function init() {
   } else {
     setStatus('ready', true);
   }
+}
+
+async function login(event) {
+  event.preventDefault();
+  authStatus.textContent = '登录中...';
+  authStatus.className = 'auth-status';
+  const response = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(Object.fromEntries(new FormData(loginForm).entries())),
+  });
+  const data = await response.json();
+  if (!data.ok) {
+    authStatus.textContent = data.error || '登录失败';
+    authStatus.className = 'auth-status bad';
+    return;
+  }
+  state.user = data.user;
+  state.sessionId = loadSessionId();
+  loginForm.reset();
+  showApp();
+  await loadApp();
+}
+
+async function logout() {
+  await fetch('/api/auth/logout', { method: 'POST' });
+  state.user = null;
+  state.sessions = [];
+  localStorage.removeItem('strategySessionId');
+  state.sessionId = createSessionId();
+  resetCurrentView('请登录后继续。');
+  showLogin();
+}
+
+function showLogin() {
+  authScreen.hidden = false;
+  shell.hidden = true;
+  setStatus('login required', false);
+}
+
+function showApp() {
+  authScreen.hidden = true;
+  shell.hidden = false;
+  currentUserName.textContent = state.user?.displayName || state.user?.username || 'signed in';
+  applyPermissions();
+}
+
+function hasPermission(permission) {
+  return (state.user?.permissions || []).includes(permission);
+}
+
+function applyPermissions() {
+  document.querySelector('#strategyChat button[type="submit"]').hidden = !hasPermission('ai.strategy.generate');
+  document.querySelector('#modelForm button[type="submit"]').hidden = !hasPermission('ai.config.write');
+  document.getElementById('useModelApi').hidden = !hasPermission('ai.config.write');
 }
 
 async function loadMarket() {
@@ -430,7 +505,7 @@ function createBacktestMessageCard(backtest, strategy, open = false, runId = '',
     badge.className = 'publish-badge good';
     badge.textContent = '已发布';
     actions.appendChild(badge);
-  } else if (runId && backtest.ok) {
+  } else if (runId && backtest.ok && hasPermission('strategy.publish')) {
     const publishButton = document.createElement('button');
     publishButton.type = 'button';
     publishButton.className = 'secondary message-chart-button';
@@ -857,12 +932,23 @@ function createMarketplaceCard(item) {
   openButton.addEventListener('click', () => openMarketplaceStrategy(item.strategy_id));
   actions.appendChild(openButton);
 
-  const subscribeButton = document.createElement('button');
-  subscribeButton.type = 'button';
-  subscribeButton.className = 'secondary message-chart-button';
-  subscribeButton.textContent = item.is_subscribed ? '取消订阅' : 'Subscribe';
-  subscribeButton.addEventListener('click', () => toggleStrategySubscription(item.strategy_id, item.is_subscribed, subscribeButton));
-  actions.appendChild(subscribeButton);
+  if (hasPermission('strategy.subscribe')) {
+    const subscribeButton = document.createElement('button');
+    subscribeButton.type = 'button';
+    subscribeButton.className = 'secondary message-chart-button';
+    subscribeButton.textContent = item.is_subscribed ? '取消订阅' : 'Subscribe';
+    subscribeButton.addEventListener('click', () => toggleStrategySubscription(item.strategy_id, item.is_subscribed, subscribeButton));
+    actions.appendChild(subscribeButton);
+  }
+
+  if (!item.is_owner && hasPermission('strategy.fork')) {
+    const forkButton = document.createElement('button');
+    forkButton.type = 'button';
+    forkButton.className = 'secondary message-chart-button';
+    forkButton.textContent = '创建我的策略';
+    forkButton.addEventListener('click', () => forkMarketplaceStrategy(item.strategy_id, forkButton));
+    actions.appendChild(forkButton);
+  }
 
   if (item.is_subscribed) {
     const badge = document.createElement('span');
@@ -907,17 +993,32 @@ async function openMarketplaceStrategy(strategyId) {
 
     const actions = document.createElement('div');
     actions.className = 'message-action-row';
-    const subscribeButton = document.createElement('button');
-    subscribeButton.type = 'button';
-    subscribeButton.className = 'secondary message-chart-button';
-    subscribeButton.textContent = item.is_subscribed ? '取消订阅' : 'Subscribe';
-    subscribeButton.addEventListener('click', () => toggleStrategySubscription(item.strategy_id, item.is_subscribed, subscribeButton));
-    const refreshButton = document.createElement('button');
-    refreshButton.type = 'button';
-    refreshButton.className = 'secondary message-chart-button';
-    refreshButton.textContent = '刷新公共缓存';
-    refreshButton.addEventListener('click', () => refreshSubscriptions(refreshButton, item.strategy_id));
-    actions.append(subscribeButton, refreshButton);
+    const buttons = [];
+    if (hasPermission('strategy.subscribe')) {
+      const subscribeButton = document.createElement('button');
+      subscribeButton.type = 'button';
+      subscribeButton.className = 'secondary message-chart-button';
+      subscribeButton.textContent = item.is_subscribed ? '取消订阅' : 'Subscribe';
+      subscribeButton.addEventListener('click', () => toggleStrategySubscription(item.strategy_id, item.is_subscribed, subscribeButton));
+      buttons.push(subscribeButton);
+    }
+    if (!item.is_owner && hasPermission('strategy.fork')) {
+      const forkButton = document.createElement('button');
+      forkButton.type = 'button';
+      forkButton.className = 'secondary message-chart-button';
+      forkButton.textContent = '创建我的策略';
+      forkButton.addEventListener('click', () => forkMarketplaceStrategy(item.strategy_id, forkButton));
+      buttons.push(forkButton);
+    }
+    if (hasPermission('strategy.subscribe')) {
+      const refreshButton = document.createElement('button');
+      refreshButton.type = 'button';
+      refreshButton.className = 'secondary message-chart-button';
+      refreshButton.textContent = '刷新公共缓存';
+      refreshButton.addEventListener('click', () => refreshSubscriptions(refreshButton, item.strategy_id));
+      buttons.push(refreshButton);
+    }
+    actions.append(...buttons);
     messagesBox.lastElementChild?.appendChild(actions);
     setStatus('strategy detail', true);
   } catch (error) {
@@ -935,6 +1036,29 @@ async function toggleStrategySubscription(strategyId, isSubscribed, button) {
     const data = await readApiJson(response, '订阅操作失败');
     if (!data.ok) throw new Error(data.error || '订阅操作失败');
     await openMarketplace({ quiet: false });
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = original;
+    addMessage('system', error.message || String(error));
+  }
+}
+
+async function forkMarketplaceStrategy(strategyId, button) {
+  const original = button.textContent;
+  button.disabled = true;
+  button.textContent = '创建中...';
+  try {
+    const response = await fetch(`/api/marketplace/strategies/${encodeURIComponent(strategyId)}/fork`, { method: 'POST' });
+    const data = await readApiJson(response, '创建我的策略失败');
+    if (!data.ok) throw new Error(data.error || '创建我的策略失败');
+    const item = data.strategy;
+    state.strategy = item.strategy;
+    state.backtest = item.backtest;
+    state.upgooseReport = item.upgoose_report || item.strategy?.upgooseReport || null;
+    renderStrategy(item.strategy || { name: item.title, summary: item.description });
+    renderBacktest(item.backtest, { openChart: true });
+    renderUpgooseReport(state.upgooseReport);
+    addMessage('system', `已创建私有策略：${item.title}`);
   } catch (error) {
     button.disabled = false;
     button.textContent = original;

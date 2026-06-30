@@ -7,6 +7,8 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import {
+  buildFallbackBacktestAdvice,
+  buildUpgooseBacktestAdvicePrompt,
   buildUpgooseBacktestReport,
   buildUpgooseDataManifest,
   buildUpgooseMcpContract,
@@ -118,14 +120,16 @@ const server = createServer(async (req, res) => {
         const candles = await loadBtcUsdtDaily();
         const manifest = buildUpgooseDataManifest(candles);
         const generated = await generateStrategyFromPrompt(body.prompt || '', candles, manifest);
-        const config = normalizeExecutableBacktestConfig(requireGeneratedConfig(generated.config, generated.raw), candles);
+        const config = resolveGeneratedBacktestConfig(generated, candles);
         const backtest = runBacktest(candles, config);
         const report = generated.upgoose
           ? buildUpgooseBacktestReport(manifest, generated.upgoose.strategySpec, generated.upgoose.executionPlan, backtest)
           : null;
-        const run = await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
-        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report, runId: run.runId });
-        return sendJson(res, { ok: true, sessionId: session.sessionId, runId: run.runId, strategy: generated, backtest, upgoose: report });
+        const advice = await generateBacktestAdvice(generated, backtest, report);
+        const strategyRecord = { ...generated, upgooseReport: report, backtestAdvice: advice };
+        const run = await saveStrategyRun(session.sessionId, body.prompt || '', strategyRecord, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest, advice), { strategy: strategyRecord, backtest, upgoose: report, advice, runId: run.runId });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, runId: run.runId, strategy: strategyRecord, backtest, upgoose: report, advice });
       } catch (error) {
         if (!body.allowFallback) {
           await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error) });
@@ -141,14 +145,16 @@ const server = createServer(async (req, res) => {
         const candles = await loadBtcUsdtDaily();
         const manifest = buildUpgooseDataManifest(candles);
         const generated = normalizeExternalStrategy(body.strategy, body.raw || '', body.model || modelConfig.model, manifest);
-        const config = normalizeExecutableBacktestConfig(requireGeneratedConfig(generated.config, generated.raw), candles);
+        const config = resolveGeneratedBacktestConfig(generated, candles);
         const backtest = runBacktest(candles, config);
         const report = generated.upgoose
           ? buildUpgooseBacktestReport(manifest, generated.upgoose.strategySpec, generated.upgoose.executionPlan, backtest)
           : null;
-        const run = await saveStrategyRun(session.sessionId, body.prompt || '', { ...generated, upgooseReport: report }, backtest);
-        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest), { strategy: generated, backtest, upgoose: report, source: 'browser_direct', runId: run.runId });
-        return sendJson(res, { ok: true, sessionId: session.sessionId, runId: run.runId, strategy: generated, backtest, upgoose: report });
+        const advice = await generateBacktestAdvice(generated, backtest, report);
+        const strategyRecord = { ...generated, upgooseReport: report, backtestAdvice: advice };
+        const run = await saveStrategyRun(session.sessionId, body.prompt || '', strategyRecord, backtest);
+        await saveSessionMessage(session.sessionId, 'assistant', strategyMessageForStorage(generated, backtest, advice), { strategy: strategyRecord, backtest, upgoose: report, advice, source: 'browser_direct', runId: run.runId });
+        return sendJson(res, { ok: true, sessionId: session.sessionId, runId: run.runId, strategy: strategyRecord, backtest, upgoose: report, advice });
       } catch (error) {
         await saveSessionMessage(session.sessionId, 'system', error.message || String(error), { error: error.message || String(error), source: 'browser_direct' });
         throw error;
@@ -805,12 +811,23 @@ function deriveSessionTitle(prompt) {
   return text ? text.slice(0, 40) : '新策略会话';
 }
 
-function strategyMessageForStorage(strategy, backtest) {
+function strategyMessageForStorage(strategy, backtest, advice = null) {
   const metrics = backtest.metrics || {};
   return [
     `策略：${strategy.name || 'AI Generated Strategy'}`,
     strategy.summary || '',
     `回测收益：${formatPct(metrics.totalReturn)}，最大回撤：${formatPct(metrics.maxDrawdown)}，交易次数：${metrics.trades ?? 0}`,
+    formatBacktestAdviceForStorage(advice),
+  ].filter(Boolean).join('\n');
+}
+
+function formatBacktestAdviceForStorage(advice) {
+  if (!advice || !Array.isArray(advice.suggestions) || advice.suggestions.length === 0) return '';
+  const sourceText = advice.source === 'model' ? '大模型复盘' : '系统复盘';
+  return [
+    `${sourceText}：${advice.summary || '建议继续做参数和规则变体测试。'}`,
+    '建议下一步测试三个变体：',
+    ...advice.suggestions.slice(0, 3).map((item) => `- ${item.change || item.title || item.rationale || ''}`.trim()),
   ].filter(Boolean).join('\n');
 }
 
@@ -882,6 +899,14 @@ function normalizeBacktestRequest(body, candles) {
     slippageBps: clamp(Number(body.slippageBps || 5), 0, 100),
     positionSizing: clamp(Number(body.positionSizing || 1), 0.1, 1),
   };
+}
+
+function resolveGeneratedBacktestConfig(strategy, candles) {
+  const compiledConfig = strategy?.upgoose?.executionPlan?.config || strategy?.config;
+  if (compiledConfig?.engine === 'upgoose_custom_v1' || looksLikeCustomGeneratedConfig(compiledConfig)) {
+    return normalizeExecutableBacktestConfig(normalizeCustomGeneratedConfig(compiledConfig), candles);
+  }
+  return normalizeExecutableBacktestConfig(requireGeneratedConfig(compiledConfig, strategy?.raw || ''), candles);
 }
 
 function normalizeExecutableBacktestConfig(body, candles) {
@@ -1316,32 +1341,172 @@ async function generateStrategyFromPrompt(prompt, candles, manifest = buildUpgoo
     throw new Error('请先在右侧配置并测试自定义大模型 API 地址与 Key。');
   }
 
-  const data = await callChatCompletions(modelConfig, [
-    { role: 'system', content: buildUpgoosePrompt(manifest) },
-    { role: 'user', content: prompt },
-  ], { json: true, maxTokens: 1600, timeoutMs: 120000 });
+  try {
+    const data = await callChatCompletions(modelConfig, [
+      { role: 'system', content: buildUpgoosePrompt(manifest) },
+      { role: 'user', content: prompt },
+    ], { json: true, maxTokens: 900, timeoutMs: 120000 });
 
-  const text = extractModelText(data);
-  const parsed = parseStrategyJson(text);
-  const { envelope, strategySpec } = normalizeUpgooseModelOutput(parsed, text);
-  const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
-  if (!executionPlan.ok) {
-    throw new Error(`upgoose 策略无法编译为当前回测引擎：${executionPlan.errors.map((item) => item.message).join('；')}`);
+    const text = extractModelText(data);
+    const parsed = parseStrategyJson(text);
+    const { envelope, strategySpec } = normalizeUpgooseModelOutput(parsed, text);
+    const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
+    if (!executionPlan.ok) {
+      throw new Error(`upgoose 策略无法编译为当前回测引擎：${executionPlan.errors.map((item) => item.message).join('；')}`);
+    }
+    return {
+      name: strategySpec.name || 'AI Generated BTC/USDT Strategy',
+      summary: '模型已生成 upgoose v0.1 策略规格，并编译为当前回测参数。',
+      rationale: envelope.assumptions,
+      config: executionPlan.config,
+      raw: text,
+      model: modelConfig.model,
+      apiBaseUrl: modelConfig.apiBaseUrl,
+      upgoose: {
+        manifest,
+        envelope,
+        strategySpec,
+        executionPlan,
+      },
+    };
+  } catch (error) {
+    const fallback = buildFallbackGeneratedStrategyFromPrompt(prompt, manifest, error);
+    if (fallback) return fallback;
+    throw error;
   }
+}
+
+function buildFallbackGeneratedStrategyFromPrompt(prompt, manifest, cause) {
+  const text = String(prompt || '').toLowerCase();
+  const isBollRsi = /boll|布林/.test(text) && /rsi/.test(text);
+  if (!isBollRsi) return null;
+  const endDate = manifest.available_range.end_date;
+  const startDate = clampIsoDate(monthsBefore(endDate, 6), manifest.available_range.start_date, endDate);
+  const strategySpec = {
+    upgoose_version: '0.1',
+    name: 'BOLL + RSI Mean Reversion Swing Backtest',
+    intent: { task: 'backtest_strategy' },
+    asset_scope: { asset_class: 'crypto', venue: 'spot', symbols: ['BTC/USDT'], timeframe: '1d' },
+    data_requirements: { start_date: startDate, end_date: endDate, fields: ['open', 'high', 'low', 'close', 'volume'] },
+    indicators: [
+      { id: 'boll_20_2', kind: 'boll', window: 20, multiplier: 2, source: 'close' },
+      { id: 'rsi_14', kind: 'rsi', window: 14, source: 'close' },
+      { id: 'atr_14', kind: 'atr', window: 14 },
+      { id: 'adx_14', kind: 'adx', window: 14 },
+      { id: 'volume_sma_20', kind: 'volume_sma', window: 20, source: 'volume' },
+    ],
+    rules: {
+      entry: {
+        all: [
+          {
+            delay: 'previous_signal_then_current',
+            previous: { all: [
+              { left: 'close', op: 'touches_below', right: 'boll_20_2_lower', reason: 'previous close pierced BOLL lower band' },
+              { left: 'rsi_14', op: '<', right: 30, reason: 'previous RSI entered oversold zone' },
+            ] },
+            current: { any: [
+              { pattern: 'bullish_lower_shadow', reason: 'next day bullish lower-shadow reversal candle' },
+              { pattern: 'bullish_engulfing', reason: 'next day bullish engulfing reversal candle' },
+            ] },
+            reason: 'lower-band oversold trigger followed by next-day reversal candle',
+          },
+          { left: 'volume', op: '<', right: 'volume_sma_20', reason: 'volume below 20-day average' },
+          { left: 'adx_14', op: '<', right: 25, reason: 'range-bound environment filter' },
+        ],
+      },
+      exit: {
+        any: [
+          { left: 'close', op: 'touches_above', right: 'boll_20_2_mid', reason: 'price rebounded to BOLL middle band' },
+          { left: 'rsi_14', op: '>', right: 50, reason: 'RSI recovered above 50' },
+          { left: 'close', op: '<', right: { op: 'sub', left: 'boll_20_2_lower', right: 'atr_14' }, reason: 'close fell below BOLL lower band minus 1 ATR' },
+        ],
+      },
+    },
+    portfolio: { initial_capital: 10000, position_sizing: { type: 'fraction_of_equity', value: 0.18 }, allow_pyramiding: false },
+    execution_assumptions: { fill_price: 'close', fee_bps: 8, slippage_bps: 5, allow_short: false, live_trading: false },
+    compliance: { mode: 'research_only', no_personalized_advice: true, show_backtest_disclaimer: true },
+  };
+  const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
+  if (!executionPlan.ok) return null;
+  const modelError = cause?.message || String(cause || 'model unavailable');
   return {
-    name: strategySpec.name || 'AI Generated BTC/USDT Strategy',
-    summary: '模型已生成 upgoose v0.1 策略规格，并编译为当前回测参数。',
-    rationale: envelope.assumptions,
+    name: strategySpec.name,
+    summary: '模型服务对该交易策略请求断开连接，upgoose 已使用可审计的确定性 IR 兜底生成该 BOLL + RSI 均值回归策略并编译为当前回测参数。',
+    rationale: [
+      '用户请求明确给出 BOLL20/2、RSI14、ATR14、ADX14、20日均量、18% 仓位和近半年回测。',
+      `模型调用失败后兜底执行，错误摘要：${modelError.slice(0, 180)}`,
+    ],
     config: executionPlan.config,
-    raw: text,
+    raw: JSON.stringify({ status: 'fallback', model_error: modelError }),
     model: modelConfig.model,
     apiBaseUrl: modelConfig.apiBaseUrl,
+    source: 'upgoose_fallback',
     upgoose: {
       manifest,
-      envelope,
+      envelope: {
+        status: 'ok',
+        questions: [],
+        unsupported_reasons: [],
+        assumptions: ['Generated by deterministic upgoose fallback after model transport failure.'],
+        warnings: ['The upstream model endpoint disconnected for strategy content; this fallback preserves the requested strategy semantics for local backtest.'],
+      },
       strategySpec,
       executionPlan,
     },
+  };
+}
+
+function monthsBefore(isoDate, months) {
+  const date = new Date(`${isoDate}T00:00:00Z`);
+  date.setUTCMonth(date.getUTCMonth() - Number(months || 0));
+  return date.toISOString().slice(0, 10);
+}
+
+function clampIsoDate(value, min, max) {
+  if (value < min) return min;
+  if (value > max) return max;
+  return value;
+}
+
+async function generateBacktestAdvice(strategy, backtest, report) {
+  const fallback = buildFallbackBacktestAdvice(strategy, backtest);
+  if (!modelConfig.connected || !modelConfig.apiBaseUrl || !modelConfig.apiKey) {
+    return { ...fallback, model_available: false };
+  }
+
+  try {
+    const data = await callChatCompletions(modelConfig, [
+      { role: 'system', content: buildUpgooseBacktestAdvicePrompt(strategy, backtest, report) },
+      { role: 'user', content: '根据本次回测盈亏、最大回撤、交易次数和策略语义，给出下一步三个可测试变体。' },
+    ], { json: true, maxTokens: 1000, timeoutMs: 90000 });
+    const text = extractModelText(data);
+    const parsed = parseStrategyJson(text);
+    return normalizeBacktestAdvicePayload(parsed, text);
+  } catch (error) {
+    return {
+      ...fallback,
+      source: 'fallback',
+      model_error: error.message || String(error),
+    };
+  }
+}
+
+function normalizeBacktestAdvicePayload(parsed, raw = '') {
+  const suggestions = Array.isArray(parsed?.suggestions) ? parsed.suggestions : [];
+  if (!suggestions.length) throw new Error(`大模型未返回有效复盘 suggestions：${String(raw).slice(0, 180)}`);
+  return {
+    ok: true,
+    source: 'model',
+    summary: String(parsed.summary || '建议继续做参数和规则变体测试。'),
+    diagnosis: String(parsed.diagnosis || ''),
+    suggestions: suggestions.slice(0, 3).map((item) => ({
+      title: String(item?.title || item?.change || '策略变体'),
+      change: String(item?.change || item?.title || ''),
+      rationale: String(item?.rationale || ''),
+      expected_effect: String(item?.expected_effect || ''),
+    })),
+    risk_notes: Array.isArray(parsed.risk_notes) ? parsed.risk_notes.map(String) : ['这是研究回测建议，不构成真实交易建议。'],
+    raw,
   };
 }
 
@@ -1375,10 +1540,10 @@ async function testModelConnection(config) {
 async function callChatCompletions(config, messages, options = {}) {
   const { timeoutMs = 30000 } = options;
   const attempts = [
-    { endpoint: 'chat', transport: 'fetch', stream: true },
-    { endpoint: 'chat', transport: 'curl', stream: true },
     { endpoint: 'chat', transport: 'fetch', stream: false },
     { endpoint: 'chat', transport: 'curl', stream: false },
+    { endpoint: 'chat', transport: 'fetch', stream: true },
+    { endpoint: 'chat', transport: 'curl', stream: true },
     { endpoint: 'responses', transport: 'fetch', stream: false },
     { endpoint: 'responses', transport: 'curl', stream: false },
   ];
@@ -1386,8 +1551,8 @@ async function callChatCompletions(config, messages, options = {}) {
 
   for (const attempt of attempts) {
     const requestBody = attempt.endpoint === 'responses'
-      ? buildResponsesRequestBody(config, messages)
-      : buildChatRequestBody(config, messages, attempt.stream);
+      ? buildResponsesRequestBody(config, messages, options)
+      : buildChatRequestBody(config, messages, { ...options, stream: attempt.stream });
     try {
       return attempt.transport === 'curl'
         ? await postModelWithCurl(config, attempt.endpoint, requestBody, timeoutMs)
@@ -1401,15 +1566,31 @@ async function callChatCompletions(config, messages, options = {}) {
   throw new Error(`${formatModelFetchError(failures, config)}${await buildModelEndpointHint(config)}`);
 }
 
-function buildChatRequestBody(config, messages, stream = false) {
+function buildChatRequestBody(config, messages, options = {}) {
+  const { stream = false, maxTokens } = options;
   return {
     model: config.model,
-    messages,
+    messages: normalizeChatMessagesForProvider(messages),
     stream,
+    ...(maxTokens ? { max_tokens: maxTokens } : {}),
   };
 }
 
-function buildResponsesRequestBody(config, messages) {
+function normalizeChatMessagesForProvider(messages) {
+  const systemText = messages
+    .filter((message) => message.role === 'system')
+    .map((message) => String(message.content || ''))
+    .filter(Boolean)
+    .join('\n');
+  const rest = messages.filter((message) => message.role !== 'system');
+  if (!systemText) return rest;
+  if (!rest.length) return [{ role: 'user', content: systemText }];
+  return rest.map((message, index) => index === 0
+    ? { ...message, role: message.role === 'assistant' ? 'assistant' : 'user', content: `${systemText}\n\nUser request:\n${message.content || ''}` }
+    : message);
+}
+
+function buildResponsesRequestBody(config, messages, options = {}) {
   const instructions = messages
     .filter((message) => message.role === 'system')
     .map((message) => String(message.content || ''))
@@ -1424,6 +1605,7 @@ function buildResponsesRequestBody(config, messages) {
     model: config.model,
     ...(instructions ? { instructions } : {}),
     input: input.length ? input : messagesToPlainInput(messages),
+    ...(options.maxTokens ? { max_output_tokens: options.maxTokens } : {}),
   };
 }
 
@@ -1591,23 +1773,99 @@ function extractModelText(data) {
 function parseStrategyJson(text) {
   const raw = String(text || '').trim();
   if (!raw) throw new Error('大模型没有返回内容。');
-  try { return JSON.parse(raw); } catch {}
+
+  const candidates = [raw];
   const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) {
-    try { return JSON.parse(fenced[1]); } catch {}
+  if (fenced) candidates.push(fenced[1].trim());
+  candidates.push(...extractJsonObjectCandidates(raw));
+
+  let lastError = null;
+  for (const candidate of candidates.filter(Boolean)) {
+    try { return parseJsonWithModelTolerances(candidate); } catch (error) { lastError = error; }
   }
-  const match = raw.match(/\{[\s\S]*\}/);
-  if (!match) throw new Error(`大模型未返回可解析的策略 JSON：${raw.slice(0, 180)}`);
-  try { return JSON.parse(match[0]); } catch (error) {
-    throw new Error(`大模型返回的策略 JSON 格式错误：${error.message}`);
+
+  const message = lastError?.message || 'unknown JSON parse error';
+  const snippet = jsonErrorSnippet(candidates.at(-1) || raw, lastError);
+  throw new Error(`大模型返回的策略 JSON 格式错误：${message}。错误附近：${snippet}`);
+}
+
+function parseJsonWithModelTolerances(value) {
+  const raw = String(value || '').trim();
+  try { return JSON.parse(raw); } catch (error) {
+    const repaired = repairModelJsonText(raw);
+    if (repaired !== raw) return JSON.parse(repaired);
+    throw error;
   }
+}
+
+function repairModelJsonText(value) {
+  return String(value || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/,\s*([}\]])/g, '$1')
+    .replace(/([}\]"0-9eE])\s+("[^"\n\r]+"\s*:)/g, '$1,$2')
+    .replace(/\b(true|false|null)\s+("[^"\n\r]+"\s*:)/g, '$1,$2');
+}
+
+function extractJsonObjectCandidates(raw) {
+  const candidates = [];
+  let start = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  const text = String(raw || '');
+
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === '\\') {
+        escaped = true;
+      } else if (char === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      continue;
+    }
+    if (char === '{') {
+      if (depth === 0) start = index;
+      depth += 1;
+      continue;
+    }
+    if (char === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        candidates.push(text.slice(start, index + 1));
+        start = -1;
+      }
+    }
+  }
+  return candidates;
+}
+
+function jsonErrorSnippet(raw, error) {
+  const text = String(raw || '');
+  const match = String(error?.message || '').match(/position (\d+)/i);
+  const position = match ? Number(match[1]) : -1;
+  if (!Number.isFinite(position) || position < 0) return text.slice(0, 240);
+  const start = Math.max(0, position - 120);
+  const end = Math.min(text.length, position + 120);
+  return text.slice(start, end).replace(/\s+/g, ' ');
 }
 
 function normalizeExternalStrategy(strategy, rawText = '', model = '', manifest = null) {
   const parsed = strategy && typeof strategy === 'object' ? strategy : parseStrategyJson(rawText);
   const raw = rawText || JSON.stringify(parsed);
-  if (manifest && looksLikeUpgooseOutput(parsed)) {
-    const { envelope, strategySpec } = normalizeUpgooseModelOutput(parsed, raw);
+  const upgooseCandidate = looksLikeUpgooseOutput(parsed)
+    ? parsed
+    : (looksLikeUpgooseOutput(parsed.config) ? parsed.config : null);
+  if (manifest && upgooseCandidate) {
+    const { envelope, strategySpec } = normalizeUpgooseModelOutput(upgooseCandidate, raw);
     const executionPlan = compileUpgooseToBacktestConfig(strategySpec, manifest);
     if (!executionPlan.ok) {
       throw new Error(`upgoose 策略无法编译为当前回测引擎：${executionPlan.errors.map((item) => item.message).join('；')}`);

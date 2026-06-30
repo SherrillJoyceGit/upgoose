@@ -11,7 +11,7 @@ const chartScroll = document.getElementById('chartScroll');
 const chartTooltip = document.getElementById('chartTooltip');
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
-let state = { market: null, strategy: null, backtest: null, upgooseManifest: null, upgooseReport: null, sessionId: loadSessionId() };
+let state = { market: null, strategy: null, backtest: null, upgooseManifest: null, upgooseMcp: null, upgooseReport: null, sessionId: loadSessionId() };
 let chartState = { backtest: null, points: [], tradePoints: [], hoverIndex: null };
 let pendingSince = 0;
 let runnerTimer = 0;
@@ -65,6 +65,7 @@ async function loadUpgooseManifest() {
     const data = await response.json();
     if (!data.ok) throw new Error(data.error || '无法读取 upgoose manifest');
     state.upgooseManifest = data.manifest;
+    state.upgooseMcp = data.mcp || null;
     status.textContent = `${data.manifest.upgoose_version} / ${data.manifest.available_range.rows} rows`;
     status.className = 'env-muted good';
     renderUpgooseManifest(data.manifest);
@@ -200,18 +201,33 @@ async function generateStrategyViaBrowser(prompt, backendError) {
 
 function buildBrowserStrategyMessages(prompt) {
   const manifest = state.upgooseManifest || {};
+  const mcp = state.upgooseMcp || {
+    protocol: 'mcp',
+    mcp_version: 'upgoose-mcp-0.1',
+    server: { name: 'upgoose' },
+    capabilities: { data_manifest: manifest },
+    response_contract: {
+      transport: 'json_object',
+      tool: 'upgoose.create_strategy_spec',
+      tool_result_shape: {
+        status: 'ok|needs_clarification|unsupported',
+        strategy_spec: 'object|null',
+        questions: [],
+        unsupported_reasons: [],
+        assumptions: [],
+        warnings: [],
+      },
+    },
+  };
   const system = [
-    '你是 upgoose 策略编译助手。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
-    '你的任务是把用户自然语言策略需求转换成 upgoose v0.1 策略规格。',
-    '只能使用 data_manifest 中声明的数据、指标、操作符、日期范围和执行能力。',
-    '不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
-    '输出一个顶层 JSON object：{"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}。不要再额外包一层 envelope。',
+    '你正在使用虚拟 MCP server: upgoose。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
+    '唯一可用工具是 upgoose.create_strategy_spec；不要声称调用真实外部工具，只按 response_contract.tool_result_shape 输出工具结果 JSON。',
+    '必须先检查用户需求是否落在 upgoose_mcp_contract.capabilities 内。只允许使用契约中声明的数据、指标、操作符、日期范围和执行能力。',
+    '如果 upgoose 不支持用户需求，必须输出 {"status":"unsupported","strategy_spec":null,"questions":[],"unsupported_reasons":["..."],"assumptions":[],"warnings":[]}。',
+    '如果缺少必要信息且无法安全默认，输出 needs_clarification。不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
     '当 status 为 ok 时，strategy_spec 必须包含 upgoose_version、intent、asset_scope、data_requirements、indicators、rules、portfolio、execution_assumptions、compliance。',
-    '优先生成 upgoose_custom_v1 可执行格式：indicators 支持 sma、rsi、atr、adx、volume_sma、slope；rules.entry/rules.exit 支持 all/any 条件组，每个条件为 {"left":"指标或字段","op":">|>=|<|<=|=|!=|crosses_above|crosses_below","right":"指标或数字或字段","reason":"可选","consecutive":"可选，连续满足N根K线"}。',
-    '字段可引用 close、open、high、low、volume、entry_price、unrealized_return。ATR 动态止损用 risk.stop_loss={"type":"atr","indicator":"atr_14","multiple":2}；百分比止损用 {"type":"percent","value":0.08}。',
-    '如果用户没有指定参数，可使用默认 initial_capital=10000、fee_bps=8、slippage_bps=5、position_sizing=1。',
     'compliance 必须为 {"mode":"research_only","no_personalized_advice":true,"show_backtest_disclaimer":true}.',
-    `data_manifest: ${JSON.stringify(manifest)}`,
+    `upgoose_mcp_contract: ${JSON.stringify(mcp)}`,
   ].join('\n');
   return [
     { role: 'system', content: system },

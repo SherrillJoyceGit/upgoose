@@ -22,8 +22,8 @@ export function buildUpgooseDataManifest(candles) {
       rows: candles.length,
     },
     available_fields: ['open', 'high', 'low', 'close', 'volume'],
-    supported_indicators: ['sma', 'rsi', 'atr', 'adx', 'volume_sma', 'slope'],
-    supported_operators: ['>', '>=', '<', '<=', '=', '!=', 'crosses_above', 'crosses_below'],
+    supported_indicators: ['sma', 'rsi', 'atr', 'adx', 'volume_sma', 'slope', 'rolling_std', 'boll', 'bollinger'],
+    supported_operators: ['>', '>=', '<', '<=', '=', '!=', 'crosses_above', 'crosses_below', 'touches_above', 'touches_below'],
     execution_capabilities: {
       engines: ['btc_usdt_ma_rsi_v1', 'upgoose_custom_v1'],
       fill_prices: ['close'],
@@ -32,6 +32,9 @@ export function buildUpgooseDataManifest(candles) {
       supports_live_trading: false,
       custom_rule_groups: ['all', 'any'],
       custom_risk_rules: ['atr_stop', 'percent_stop', 'entry_price_reference'],
+      custom_expression_refs: ['prev.open', 'prev.high', 'prev.low', 'prev.close', 'prev.volume', 'open_1', 'high_1', 'low_1', 'close_1'],
+      custom_expression_ops: ['add', 'sub', 'mul', 'div', 'offset', 'indicator'],
+      candlestick_patterns: ['bullish_lower_shadow', 'bullish_engulfing', 'bearish_engulfing', 'bullish_candle', 'bearish_candle'],
     },
     constraints: {
       min_indicator_window: 2,
@@ -41,19 +44,108 @@ export function buildUpgooseDataManifest(candles) {
   };
 }
 
+export function buildUpgooseMcpContract(manifest) {
+  return {
+    protocol: 'mcp',
+    mcp_version: 'upgoose-mcp-0.1',
+    server: {
+      name: 'upgoose',
+      description: 'Generate and validate executable research-only BTC/USDT backtest strategy specs.',
+    },
+    tools: [
+      {
+        name: 'upgoose.create_strategy_spec',
+        description: 'Convert a user strategy request into an upgoose v0.1 strategy_spec when supported.',
+        input_schema: {
+          type: 'object',
+          required: ['user_request', 'data_manifest'],
+          properties: {
+            user_request: { type: 'string' },
+            data_manifest: { type: 'object' },
+          },
+        },
+        output_schema: {
+          type: 'object',
+          required: ['status'],
+          properties: {
+            status: { type: 'string', enum: ['ok', 'needs_clarification', 'unsupported'] },
+            strategy_spec: { type: ['object', 'null'] },
+            questions: { type: 'array', items: { type: 'string' } },
+            unsupported_reasons: { type: 'array', items: { type: 'string' } },
+            assumptions: { type: 'array', items: { type: 'string' } },
+            warnings: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+      {
+        name: 'upgoose.validate_strategy_spec',
+        description: 'Check whether a strategy_spec only uses supported upgoose data, indicators, operators, and execution assumptions.',
+        input_schema: { type: 'object', required: ['strategy_spec'], properties: { strategy_spec: { type: 'object' } } },
+      },
+    ],
+    capabilities: {
+      data_manifest: manifest,
+      allowed_indicators: manifest.supported_indicators,
+      allowed_operators: manifest.supported_operators,
+      allowed_fields: manifest.available_fields,
+      execution_capabilities: manifest.execution_capabilities,
+      constraints: manifest.constraints,
+      supported_strategy_shape: {
+        required_strategy_spec_fields: ['upgoose_version', 'intent', 'asset_scope', 'data_requirements', 'indicators', 'rules', 'portfolio', 'execution_assumptions', 'compliance'],
+        rule_groups: ['all', 'any'],
+        condition_shape: {
+          left: 'indicator id, field, numeric value, or expression object',
+          op: manifest.supported_operators,
+          right: 'indicator id, field, numeric value, or expression object',
+          optional: ['reason', 'consecutive', 'delay'],
+        },
+        expression_refs: manifest.execution_capabilities.custom_expression_refs,
+        expression_ops: manifest.execution_capabilities.custom_expression_ops,
+        candlestick_patterns: manifest.execution_capabilities.candlestick_patterns,
+        risk_stop_loss: [
+          { type: 'atr', fields: ['indicator', 'multiple'] },
+          { type: 'percent', fields: ['value'] },
+        ],
+      },
+      defaults: {
+        initial_capital: 10000,
+        fee_bps: 8,
+        slippage_bps: 5,
+        position_sizing: 1,
+      },
+      unsupported_policy: [
+        'Do not invent indicators, operators, fields, assets, timeframes, execution features, or data sources outside this contract.',
+        'If the user asks for unsupported assets, non-daily timeframes, shorting, leverage, futures, options, live trading, external data, or unsupported indicators, return status unsupported with clear unsupported_reasons.',
+        'If the request is ambiguous but appears supportable, return needs_clarification with questions instead of guessing core strategy logic.',
+      ],
+    },
+    response_contract: {
+      transport: 'json_object',
+      tool: 'upgoose.create_strategy_spec',
+      tool_result_shape: {
+        status: 'ok|needs_clarification|unsupported',
+        strategy_spec: 'object|null',
+        questions: [],
+        unsupported_reasons: [],
+        assumptions: [],
+        warnings: [],
+      },
+    },
+  };
+}
+
 export function buildUpgoosePrompt(manifest) {
+  const contract = buildUpgooseMcpContract(manifest);
   return [
-    '你是 upgoose 策略编译助手。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
+    '你正在使用虚拟 MCP server: upgoose。必须只输出一个 JSON object，不要 Markdown，不要代码块。',
+    '唯一可用工具是 upgoose.create_strategy_spec；不要声称调用真实外部工具，只按 response_contract.tool_result_shape 输出工具结果 JSON。',
     '你的任务是把用户自然语言策略需求转换成 upgoose v0.1 策略规格。',
-    '只能使用 data_manifest 中声明的数据、指标、操作符、日期范围和执行能力。',
-    '不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
-    '输出一个顶层 JSON object：{"status":"ok|needs_clarification|unsupported","strategy_spec":{},"questions":[],"unsupported_reasons":[],"assumptions":[],"warnings":[]}。不要再额外包一层 envelope。',
+    '必须先检查用户需求是否落在 upgoose_mcp_contract.capabilities 内。只允许使用契约中声明的数据、指标、操作符、日期范围和执行能力。',
+    '如果 upgoose 不支持用户需求，必须输出 {"status":"unsupported","strategy_spec":null,"questions":[],"unsupported_reasons":["..."],"assumptions":[],"warnings":[]}。',
+    '如果缺少必要信息且无法安全默认，输出 needs_clarification。不要生成 SQL，不要提及数据库表名，不要输出真实交易或买卖建议。',
     '当 status 为 ok 时，strategy_spec 必须包含 upgoose_version、intent、asset_scope、data_requirements、indicators、rules、portfolio、execution_assumptions、compliance。',
-    '优先生成 upgoose_custom_v1 可执行格式：indicators 支持 sma、rsi、atr、adx、volume_sma、slope；rules.entry/rules.exit 支持 all/any 条件组，每个条件为 {"left":"指标或字段","op":">|>=|<|<=|=|!=|crosses_above|crosses_below","right":"指标或数字或字段","reason":"可选","consecutive":"可选，连续满足N根K线"}。',
-    '字段可引用 close、open、high、low、volume、entry_price、unrealized_return。ATR 动态止损用 risk.stop_loss={"type":"atr","indicator":"atr_14","multiple":2}；百分比止损用 {"type":"percent","value":0.08}。',
-    '如果用户没有指定参数，可使用默认 initial_capital=10000、fee_bps=8、slippage_bps=5、position_sizing=1。',
-    'compliance 必须为 {"mode":"research_only","no_personalized_advice":true,"show_backtest_disclaimer":true}.',
-    `data_manifest: ${JSON.stringify(manifest)}`,
+    '优先生成 upgoose_custom_v1 可执行格式。compliance 必须为 {"mode":"research_only","no_personalized_advice":true,"show_backtest_disclaimer":true}.',
+    `upgoose_mcp_contract: ${JSON.stringify(contract)}`,
   ].join('\n');
 }
 
@@ -61,6 +153,9 @@ export function extractUpgooseModelPayload(parsed) {
   if (!parsed || typeof parsed !== 'object') {
     return { envelope: {}, status: 'ok', strategySpec: null };
   }
+  const unwrapped = unwrapUpgooseMcpToolResult(parsed);
+  if (unwrapped !== parsed) return extractUpgooseModelPayload(unwrapped);
+
   const nestedEnvelope = parsed.envelope && typeof parsed.envelope === 'object' ? parsed.envelope : null;
   const envelope = nestedEnvelope || parsed;
   const status = envelope.status || parsed.status || 'ok';
@@ -72,6 +167,33 @@ export function extractUpgooseModelPayload(parsed) {
     || nestedEnvelope?.playbook
     || (looksLikeStrategySpec(envelope) ? envelope : parsed);
   return { envelope, status, strategySpec };
+}
+
+function unwrapUpgooseMcpToolResult(value) {
+  if (!value || typeof value !== 'object') return value;
+  const toolName = value.tool || value.tool_name || value.name;
+  if (isUpgooseToolName(toolName)) {
+    if (value.result && typeof value.result === 'object') return value.result;
+    if (value.arguments && typeof value.arguments === 'object') return value.arguments;
+    if (value.input && typeof value.input === 'object') return value.input;
+  }
+  if (value.mcp && typeof value.mcp === 'object') {
+    if (value.mcp.tool_result && typeof value.mcp.tool_result === 'object') return value.mcp.tool_result;
+    if (value.mcp.result && typeof value.mcp.result === 'object') return value.mcp.result;
+  }
+  if (Array.isArray(value.content)) {
+    const toolPart = value.content.find((part) => part && typeof part === 'object' && (part.type === 'tool_result' || isUpgooseToolName(part.tool || part.tool_name || part.name)));
+    if (toolPart) {
+      if (toolPart.result && typeof toolPart.result === 'object') return toolPart.result;
+      if (toolPart.json && typeof toolPart.json === 'object') return toolPart.json;
+      if (toolPart.arguments && typeof toolPart.arguments === 'object') return toolPart.arguments;
+    }
+  }
+  return value;
+}
+
+function isUpgooseToolName(name) {
+  return typeof name === 'string' && name.startsWith('upgoose.');
 }
 
 export function normalizeUpgooseModelOutput(parsed, rawText = '') {
@@ -90,7 +212,8 @@ export function normalizeUpgooseModelOutput(parsed, rawText = '') {
   if (status !== 'ok') {
     throw new Error(`upgoose 返回了未知状态：${status}`);
   }
-  const validation = validateUpgooseStrategySpec(strategySpec);
+  const normalizedStrategySpec = normalizeUpgooseStrategySpec(strategySpec);
+  const validation = validateUpgooseStrategySpec(normalizedStrategySpec);
   if (!validation.ok) {
     throw new Error(`upgoose 策略规格校验失败：${validation.errors.map((item) => item.message).join('；')}`);
   }
@@ -102,7 +225,7 @@ export function normalizeUpgooseModelOutput(parsed, rawText = '') {
       assumptions: Array.isArray(envelope.assumptions) ? envelope.assumptions : [],
       warnings: Array.isArray(envelope.warnings) ? envelope.warnings : [],
     },
-    strategySpec,
+    strategySpec: normalizedStrategySpec,
   };
 }
 
@@ -214,19 +337,42 @@ export function buildUpgooseBacktestReport(manifest, strategySpec, executionPlan
   };
 }
 
+export function normalizeUpgooseStrategySpec(spec) {
+  if (!spec || typeof spec !== 'object') return spec;
+  const hasStrategyShape = Array.isArray(spec.indicators) || spec.rules || spec.asset_scope || spec.data_requirements;
+  if (!hasStrategyShape) return spec;
+  const intent = spec.intent && typeof spec.intent === 'object' ? spec.intent : {};
+  const compliance = spec.compliance && typeof spec.compliance === 'object' ? spec.compliance : {};
+  return {
+    ...spec,
+    upgoose_version: spec.upgoose_version || '0.1',
+    intent: {
+      ...intent,
+      task: intent.task || spec.task || 'backtest_strategy',
+    },
+    compliance: {
+      mode: compliance.mode || 'research_only',
+      no_personalized_advice: compliance.no_personalized_advice ?? true,
+      show_backtest_disclaimer: compliance.show_backtest_disclaimer ?? true,
+      ...compliance,
+    },
+  };
+}
+
 export function validateUpgooseStrategySpec(spec) {
+  const normalized = normalizeUpgooseStrategySpec(spec);
   const errors = [];
-  if (!spec || typeof spec !== 'object') {
+  if (!normalized || typeof normalized !== 'object') {
     return { ok: false, errors: [{ code: 'INVALID_SCHEMA', message: 'strategy_spec must be an object.' }] };
   }
-  requireField(errors, spec.upgoose_version === '0.1', 'upgoose_version must be 0.1.', 'upgoose_version');
-  requireField(errors, spec.intent?.task === 'backtest_strategy', 'intent.task must be backtest_strategy.', 'intent.task');
-  requireField(errors, spec.asset_scope?.asset_class === 'crypto', 'asset_scope.asset_class must be crypto.', 'asset_scope.asset_class');
-  requireField(errors, spec.asset_scope?.symbols?.[0] === 'BTC/USDT', 'asset_scope.symbols must contain BTC/USDT.', 'asset_scope.symbols');
-  requireField(errors, Array.isArray(spec.indicators) && spec.indicators.length > 0, 'indicators must be a non-empty array.', 'indicators');
-  requireField(errors, spec.rules?.entry && spec.rules?.exit, 'rules.entry and rules.exit are required.', 'rules');
-  requireField(errors, spec.compliance?.mode === 'research_only', 'compliance.mode must be research_only.', 'compliance.mode');
-  requireField(errors, spec.compliance?.no_personalized_advice === true, 'compliance.no_personalized_advice must be true.', 'compliance.no_personalized_advice');
+  requireField(errors, normalized.upgoose_version === '0.1', 'upgoose_version must be 0.1.', 'upgoose_version');
+  requireField(errors, normalized.intent?.task === 'backtest_strategy', 'intent.task must be backtest_strategy.', 'intent.task');
+  requireField(errors, normalized.asset_scope?.asset_class === 'crypto', 'asset_scope.asset_class must be crypto.', 'asset_scope.asset_class');
+  requireField(errors, normalized.asset_scope?.symbols?.[0] === 'BTC/USDT', 'asset_scope.symbols must contain BTC/USDT.', 'asset_scope.symbols');
+  requireField(errors, Array.isArray(normalized.indicators) && normalized.indicators.length > 0, 'indicators must be a non-empty array.', 'indicators');
+  requireField(errors, normalized.rules?.entry && normalized.rules?.exit, 'rules.entry and rules.exit are required.', 'rules');
+  requireField(errors, normalized.compliance?.mode === 'research_only', 'compliance.mode must be research_only.', 'compliance.mode');
+  requireField(errors, normalized.compliance?.no_personalized_advice === true, 'compliance.no_personalized_advice must be true.', 'compliance.no_personalized_advice');
   return { ok: errors.length === 0, errors };
 }
 

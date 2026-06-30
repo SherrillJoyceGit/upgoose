@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import {
   buildUpgooseBacktestReport,
   buildUpgooseDataManifest,
+  buildUpgooseMcpContract,
   buildUpgoosePrompt,
   compileUpgooseToBacktestConfig,
   extractUpgooseModelPayload,
@@ -64,7 +65,8 @@ const server = createServer(async (req, res) => {
 
     if (url.pathname === '/api/upgoose/manifest' && req.method === 'GET') {
       const candles = await loadBtcUsdtDaily();
-      return sendJson(res, { ok: true, manifest: buildUpgooseDataManifest(candles) });
+      const manifest = buildUpgooseDataManifest(candles);
+      return sendJson(res, { ok: true, manifest, mcp: buildUpgooseMcpContract(manifest) });
     }
 
     if (url.pathname === '/api/upgoose/validate' && req.method === 'POST') {
@@ -1060,23 +1062,39 @@ function runCustomUpgooseBacktest(candles, config) {
 function buildCustomIndicatorSeries(sample, indicators) {
   const series = {};
   const fieldValues = (field) => sample.map((row) => Number(row[field]));
+  const sourceValues = (source) => series[source] || fieldValues(source);
   indicators.forEach((item) => {
     const kind = item.kind || item.type;
     const id = item.id || `${kind}_${item.window || item.lookback || 'x'}`;
     const windowSize = Number(item.window || item.lookback || 14);
     const source = item.source || (kind === 'volume_sma' ? 'volume' : 'close');
     if (kind === 'sma' || kind === 'volume_sma') {
-      const values = series[source] || fieldValues(source);
+      const values = sourceValues(source);
       series[id] = sample.map((_, index) => sma(values, index, windowSize));
+    } else if (kind === 'rolling_std' || kind === 'stddev' || kind === 'standard_deviation') {
+      const values = sourceValues(source);
+      series[id] = sample.map((_, index) => calcRollingStd(values, index, windowSize));
+    } else if (kind === 'boll' || kind === 'bollinger') {
+      const values = sourceValues(source);
+      const multiplier = Number(item.multiplier ?? item.stddev_multiplier ?? 2);
+      const midId = item.mid_id || `${id}_mid`;
+      const upperId = item.upper_id || `${id}_upper`;
+      const lowerId = item.lower_id || `${id}_lower`;
+      const mid = sample.map((_, index) => sma(values, index, windowSize));
+      const std = sample.map((_, index) => calcRollingStd(values, index, windowSize));
+      series[id] = mid;
+      series[midId] = mid;
+      series[upperId] = mid.map((value, index) => (Number.isFinite(value) && Number.isFinite(std[index]) ? round(value + std[index] * multiplier) : null));
+      series[lowerId] = mid.map((value, index) => (Number.isFinite(value) && Number.isFinite(std[index]) ? round(value - std[index] * multiplier) : null));
     } else if (kind === 'rsi') {
-      series[id] = sample.map((_, index) => calcRsi(fieldValues(source), index, windowSize));
+      series[id] = sample.map((_, index) => calcRsi(sourceValues(source), index, windowSize));
     } else if (kind === 'atr') {
       series[id] = sample.map((_, index) => calcAtr(sample, index, windowSize));
     } else if (kind === 'adx') {
       series[id] = sample.map((_, index) => calcAdx(sample, index, windowSize));
     } else if (kind === 'slope') {
       const lookback = Number(item.lookback || item.window || 1);
-      const values = series[item.source_indicator || source] || fieldValues(source);
+      const values = sourceValues(item.source_indicator || source);
       series[id] = sample.map((_, index) => {
         if (index < lookback || values[index] === null || values[index - lookback] === null) return null;
         return round((values[index] - values[index - lookback]) / lookback, 6);
@@ -1107,28 +1125,42 @@ function evalRuleGroup(group, context) {
   if (Array.isArray(group)) return group.every((condition) => evalCondition(condition, context));
   if (Array.isArray(group.all)) return group.all.every((condition) => evalCondition(condition, context));
   if (Array.isArray(group.any)) return group.any.some((condition) => evalCondition(condition, context));
-  if (group.left && group.op) return evalCondition(group, context);
+  if ((group.left !== undefined && group.op) || group.pattern || group.delay) return evalCondition(group, context);
   return false;
 }
 
 function evalCondition(condition, context) {
+  if (!condition || typeof condition !== 'object') return false;
+  if (condition.delay === 'previous_signal_then_current') {
+    const previousContext = shiftedContext(context, 1);
+    return Boolean(
+      previousContext.row
+      && evalRuleGroup(condition.previous || condition.trigger, previousContext)
+      && evalRuleGroup(condition.current || condition.confirm, context)
+    );
+  }
+  if (condition.pattern) return evalCandlestickPattern(condition.pattern, context);
+
   const consecutive = Number(condition.consecutive || 0);
   if (consecutive > 1) {
     const single = { ...condition };
     delete single.consecutive;
     for (let offset = 0; offset < consecutive; offset += 1) {
-      const index = context.index - offset;
-      if (index < 0 || !evalCondition(single, { ...context, index, row: context.sample[index] })) return false;
+      const shifted = shiftedContext(context, offset);
+      if (!shifted.row || !evalCondition(single, shifted)) return false;
     }
     return true;
   }
   const left = valueAt(condition.left, context);
   const right = valueAt(condition.right, context);
-  const prevLeft = valueAt(condition.left, { ...context, index: context.index - 1, row: context.sample[context.index - 1] });
-  const prevRight = valueAt(condition.right, { ...context, index: context.index - 1, row: context.sample[context.index - 1] });
+  const prevContext = shiftedContext(context, 1);
+  const prevLeft = valueAt(condition.left, prevContext);
+  const prevRight = valueAt(condition.right, prevContext);
   if (![left, right].every(Number.isFinite)) return false;
   if (condition.op === 'crosses_above') return Number.isFinite(prevLeft) && Number.isFinite(prevRight) && prevLeft <= prevRight && left > right;
   if (condition.op === 'crosses_below') return Number.isFinite(prevLeft) && Number.isFinite(prevRight) && prevLeft >= prevRight && left < right;
+  if (condition.op === 'touches_above') return left >= right;
+  if (condition.op === 'touches_below') return left <= right;
   if (condition.op === '>') return left > right;
   if (condition.op === '>=') return left >= right;
   if (condition.op === '<') return left < right;
@@ -1144,22 +1176,76 @@ function valueAt(ref, context) {
     if (ref.trim() !== '' && Number.isFinite(Number(ref))) return Number(ref);
     if (ref === 'entry_price') return context.entryPrice || null;
     if (ref === 'unrealized_return') return context.entryPrice > 0 ? context.row.close / context.entryPrice - 1 : null;
+    if (ref.startsWith('prev.')) return fieldAt(ref.slice(5), context, 1);
+    const shiftedField = ref.match(/^(open|high|low|close|volume)_(\d+)$/);
+    if (shiftedField) return fieldAt(shiftedField[1], context, Number(shiftedField[2]));
     if (['open', 'high', 'low', 'close', 'volume'].includes(ref)) return Number(context.row?.[ref]);
     return context.indicators?.[ref]?.[context.index] ?? null;
   }
   if (ref && typeof ref === 'object') {
-    const base = valueAt(ref.ref || ref.base || 0, context) || 0;
-    const multiplier = Number(ref.multiplier ?? 1);
-    if (ref.plus_indicator) return base + (valueAt(ref.plus_indicator, context) || 0) * multiplier;
-    if (ref.minus_indicator) return base - (valueAt(ref.minus_indicator, context) || 0) * multiplier;
     if (ref.value !== undefined) return Number(ref.value);
+    if (ref.field) return fieldAt(ref.field, context, Number(ref.offset || ref.shift || 0));
+    if (ref.indicator) return indicatorAt(ref.indicator, context, Number(ref.offset || ref.shift || 0));
+    if (ref.ref && (ref.offset || ref.shift)) return valueAt(ref.ref, shiftedContext(context, Number(ref.offset || ref.shift)));
+    if (['add', 'sub', 'mul', 'div'].includes(ref.op)) {
+      const left = valueAt(ref.left, context);
+      const right = valueAt(ref.right, context);
+      if (![left, right].every(Number.isFinite)) return null;
+      if (ref.op === 'add') return left + right;
+      if (ref.op === 'sub') return left - right;
+      if (ref.op === 'mul') return left * right;
+      if (ref.op === 'div') return right === 0 ? null : left / right;
+    }
+    const base = valueAt(ref.ref || ref.base || 0, context);
+    const multiplier = Number(ref.multiplier ?? 1);
+    if (ref.plus_indicator) return (base || 0) + (valueAt(ref.plus_indicator, context) || 0) * multiplier;
+    if (ref.minus_indicator) return (base || 0) - (valueAt(ref.minus_indicator, context) || 0) * multiplier;
   }
   return null;
+}
+
+function shiftedContext(context, barsBack) {
+  const index = context.index - Number(barsBack || 0);
+  return { ...context, index, row: context.sample[index] };
+}
+
+function fieldAt(field, context, barsBack = 0) {
+  const shifted = shiftedContext(context, barsBack);
+  return Number(shifted.row?.[field]);
+}
+
+function indicatorAt(id, context, barsBack = 0) {
+  const index = context.index - Number(barsBack || 0);
+  return context.indicators?.[id]?.[index] ?? null;
+}
+
+function evalCandlestickPattern(pattern, context) {
+  const row = context.row;
+  const prev = context.sample[context.index - 1];
+  if (!row) return false;
+  const body = Math.abs(row.close - row.open);
+  const lowerShadow = Math.min(row.open, row.close) - row.low;
+  const upperShadow = row.high - Math.max(row.open, row.close);
+  if (pattern === 'bullish_candle') return row.close > row.open;
+  if (pattern === 'bearish_candle') return row.close < row.open;
+  if (pattern === 'bullish_lower_shadow') return row.close > row.open && lowerShadow >= body * 1.5 && lowerShadow > upperShadow;
+  if (pattern === 'bearish_lower_shadow') return row.close < row.open && lowerShadow >= body * 1.5 && lowerShadow > upperShadow;
+  if (!prev) return false;
+  if (pattern === 'bullish_engulfing') return prev.close < prev.open && row.close > row.open && row.open <= prev.close && row.close >= prev.open;
+  if (pattern === 'bearish_engulfing') return prev.close > prev.open && row.close < row.open && row.open >= prev.close && row.close <= prev.open;
+  return false;
 }
 
 function ruleReason(group) {
   const conditions = Array.isArray(group?.all) ? group.all : Array.isArray(group?.any) ? group.any : Array.isArray(group) ? group : [];
   return conditions.find((condition) => condition.reason)?.reason || '';
+}
+
+function calcRollingStd(values, index, windowSize) {
+  if (index < windowSize - 1 || index < 0) return null;
+  const window = values.slice(index - windowSize + 1, index + 1).filter(Number.isFinite);
+  if (window.length < windowSize) return null;
+  return round(stdev(window));
 }
 
 function calcAtr(rows, index, windowSize) {

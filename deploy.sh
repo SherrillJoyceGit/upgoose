@@ -35,8 +35,10 @@ log "checking local service entry"
 (
   cd "$APP_DIR"
   npm run check
-  if [ -f server/upgoose/index.mjs ]; then
-    node --check server/upgoose/index.mjs
+  if [ -d server/upgoose ]; then
+    find server/upgoose -name '*.mjs' | sort | while IFS= read -r file; do
+      node --check "$file"
+    done
   fi
 )
 
@@ -70,6 +72,12 @@ else
   printf 'PORT=$PORT\n' > '$REMOTE_DIR/.env'
   chmod 600 '$REMOTE_DIR/.env'
 fi
+test -f '$REMOTE_DIR/server/upgoose/index.mjs'
+UPGOOSE_COUNT=\$(find '$REMOTE_DIR/server/upgoose' -name '*.mjs' | wc -l | tr -d ' ')
+if [ "\$UPGOOSE_COUNT" -lt 1 ]; then
+  echo 'server/upgoose modules were not deployed' >&2
+  exit 1
+fi
 if [ -f /etc/systemd/system/$SERVICE_NAME ]; then
   sed -i 's/^Environment=PORT=.*/Environment=PORT=$PORT/' /etc/systemd/system/$SERVICE_NAME
 else
@@ -102,12 +110,17 @@ systemctl enable '$SERVICE_NAME' >/dev/null
 "
 
 log "restarting $SERVICE_NAME"
-ssh "$REMOTE" "set -e
-systemctl restart '$SERVICE_NAME'
+ssh "$REMOTE" PORT="$PORT" SERVICE_NAME="$SERVICE_NAME" bash -s <<'REMOTE_RESTART'
+set -e
+systemctl restart "$SERVICE_NAME"
 sleep 3
-systemctl is-active '$SERVICE_NAME' >/dev/null
-ss -ltnp 'sport = :$PORT' | tail -n +2 | grep -q .
+systemctl is-active "$SERVICE_NAME" >/dev/null
+ss -ltnp "sport = :$PORT" | tail -n +2 | grep -q .
 curl -fsS --max-time 10 'http://127.0.0.1/api/health' >/dev/null
-"
+MANIFEST_JSON=$(curl -fsS --max-time 10 'http://127.0.0.1/api/upgoose/manifest')
+printf '%s' "$MANIFEST_JSON" | grep -q '"ok":true'
+printf '%s' "$MANIFEST_JSON" | grep -q '"manifest":'
+printf '%s' "$MANIFEST_JSON" | grep -q '"mcp":'
+REMOTE_RESTART
 
 log "deployment complete: $REMOTE:$PORT"

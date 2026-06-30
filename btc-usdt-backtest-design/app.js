@@ -100,6 +100,8 @@ async function logout() {
 function showLogin() {
   authScreen.hidden = false;
   shell.hidden = true;
+  authStatus.textContent = '请输入测试账号。';
+  authStatus.className = 'auth-status';
   setStatus('login required', false);
 }
 

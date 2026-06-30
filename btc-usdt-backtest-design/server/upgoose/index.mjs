@@ -348,7 +348,8 @@ export function normalizeUpgooseStrategySpec(spec) {
     upgoose_version: spec.upgoose_version || '0.1',
     intent: {
       ...intent,
-      task: intent.task || spec.task || 'backtest_strategy',
+      original_task: intent.task && intent.task !== 'backtest_strategy' ? intent.task : intent.original_task,
+      task: 'backtest_strategy',
     },
     compliance: {
       mode: compliance.mode || 'research_only',
